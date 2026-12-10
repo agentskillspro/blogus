@@ -503,6 +503,10 @@ class PythonPromptParser:
                 if returns:
                     out["returns"] = returns
             return out
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            # [f(x) for x in items]: the shape, and what it iterates over, resolved
+            out = {"comprehension": ast.unparse(node), "over": [r(g.iter) for g in node.generators]}
+            return out
         if isinstance(node, ast.IfExp):
             return {"if": r(node.test), "then": r(node.body), "else": r(node.orelse)}
         if isinstance(node, ast.BoolOp):

@@ -37,8 +37,10 @@ MARKER_PATTERN = re.compile(
 
 # NAME = value, with or without const/let/var (so reassignments count too).
 CONST_ASSIGN = re.compile(
-    r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?::\s*[\w.<>\[\]| ]+\s*)?(?:[-+*/%&|^]|\?\?|\|\||&&)?=(?![=>])\s*"
+    r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?::\s*(?:[\w.<>\[\]| ,]+|\{[^{}=;]*\})\s*)?(?:[-+*/%&|^]|\?\?|\|\||&&)?=(?![=>])\s*"
 )
+# for (const x of items) / for (const [k, v] in obj): x is each item of items.
+FOR_OF = re.compile(r"\bfor\s*(?:await\s*)?\(\s*(?:const|let|var)\s+")
 # obj.key = value, obj["key"] += value: a change to what obj holds.
 PROP_ASSIGN = re.compile(
     r"(?<![\w$.])([A-Za-z_$][\w$]*)(?:\??\.[A-Za-z_$][\w$]*|\[[^\]\n]*\])+\s*(?:[-+]|\?\?)?=(?![=>])\s*"
@@ -246,6 +248,14 @@ class JSPromptParser:
             self._line_starts.append(m.end())
         self._used_markers: set[int] = set()
         self.uncertain = False
+        # import { generateText as gen } from "ai": gen(...) is the same call.
+        self._aliases = [
+            (rf"(?<![\w$.]){re.escape(m.group(2))}\s*\(", "vercel-ai")
+            for m in re.finditer(
+                r"\b(generateText|streamText|generateObject|streamObject)\s+as\s+([A-Za-z_$][\w$]*)",
+                source,
+            )
+        ]
         self._consts = self._string_constants()
         self._scan_calls()
         if self.uncertain:  # one misread makes the whole file's extraction suspect
@@ -371,8 +381,8 @@ class JSPromptParser:
                 continue
             open_pos = m.start(1)
             close = self._call_end(open_pos)  # the whole pattern, defaults included
-            rest = self._source[close : close + 50]
-            eq = re.match(r"\s*=(?![=>])\s*", rest)
+            rest = self._source[close : close + 200]
+            eq = re.match(r"\s*(?::\s*[^=;]+?)?\s*=(?![=>])\s*", rest)  # optional TS annotation
             if not eq:
                 continue
             value = self._value_at(close + eq.end())
@@ -381,6 +391,27 @@ class JSPromptParser:
             pattern_text = self._normalized(open_pos, close)
             for name in set(IDENT.findall(self._code_only(open_pos, close))):
                 add(name, ({"from": value[0], "pattern": pattern_text}, value[1]))
+        for m in FOR_OF.finditer(self._source):
+            if not self._is_code(m.start()):
+                continue
+            start = m.end()
+            if self._source[start : start + 1] in "{[":
+                head_end = self._call_end(start)
+            else:
+                ident = IDENT.match(self._source, start)
+                if not ident:
+                    continue
+                head_end = ident.end()
+            loop = re.match(
+                r"\s*(?::\s*[^=;)]+?)?\s+(of|in)\s+", self._source[head_end : head_end + 200]
+            )
+            if not loop:
+                continue
+            value = self._value_at(head_end + loop.end())
+            if value is None:
+                continue
+            for name in set(IDENT.findall(self._code_only(start, head_end))):
+                add(name, ({"each": value[0], loop.group(1): True}, value[1]))
         return found
 
     def _refs(self, names: set[str]) -> dict:
@@ -464,7 +495,7 @@ class JSPromptParser:
 
     def _scan_calls(self) -> None:
         claimed: list[tuple[int, int]] = []
-        for pattern, api in LLM_CALL_PATTERNS:
+        for pattern, api in LLM_CALL_PATTERNS + self._aliases:
             for m in re.finditer(pattern, self._source):
                 if any(s <= m.start() < e for s, e in claimed):
                     continue
@@ -553,7 +584,17 @@ class JSPromptParser:
         start = self._line_starts[line - 1]
         if start >= len(self._kinds) or self._kinds[start] != "c":
             return False
-        return not any(s < start < e for s, e in self._templates.items())
+        if any(s < start < e for s, e in self._templates.items()):
+            return False
+        # Only at a statement boundary: the line starts a statement (not JSX
+        # text or a {...} child) and the previous code line ended one.
+        first = self._code_text(line).lstrip()[:1]
+        if first in ("{", "<", ")", "]", "}") or not first:
+            return False
+        prev = line - 1
+        while prev >= 1 and not self._code_text(prev).strip():
+            prev -= 1
+        return prev < 1 or self._code_text(prev).rstrip().endswith((";", "{", "}"))
 
     def _comment_line(self, line: int) -> bool:
         text = self._lines[line - 1] if 0 < line <= len(self._lines) else ""

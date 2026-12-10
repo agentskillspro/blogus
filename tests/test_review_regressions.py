@@ -905,3 +905,40 @@ def test_whole_file_artifacts_get_no_marker_churn(tmp_path):
         assert blogus(tmp_path, "fix", "--yes").exit_code == 0
     doc = json.loads(blogus(tmp_path, "check", "--json").stdout)
     assert not [f for f in doc["findings"] if f["code"] == "marker.outdated"]
+
+
+# ------------------------------------------- final calibrated review (round 6)
+
+
+def test_python_comprehension_dependencies():
+    src = (
+        'import openai\nc = openai.OpenAI()\nexamples = ["OLD"]\n'
+        'messages = [{"role": "user", "content": t} for t in examples]\n'
+        'c.chat.completions.create(model="m", messages=messages)\n'
+    )
+    assert code_hash(src) != code_hash(src.replace("OLD", "NEW"))
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'const prompts = ["OLD"];\nfor (const prompt of prompts) {\n  await generateText({model, prompt});\n}\n',
+        'type C = {system: string};\nconst opts: C = {system: "OLD"};\nconst {system}: C = opts;\ngenerateText({model, system});\n',
+        'const opts: {system: string} = {system: "OLD"};\nclient.messages.create(opts);\n',
+        'import { generateText as gen } from "ai";\nawait gen({model, prompt: "OLD"});\n',
+    ],
+    ids=["for-of", "typed-destructuring", "inline-type", "import-alias"],
+)
+def test_js_common_forms(src):
+    before = code_hash(src, JSPromptParser)
+    assert len(before) == 1 and before != code_hash(src.replace("OLD", "NEW"), JSPromptParser)
+
+
+def test_fix_leaves_jsx_alone(tmp_path):
+    src = (
+        "async function View() {\n  return <pre>\n"
+        '    {(await generateText({model, prompt: "hello"})).text}\n  </pre>;\n}\n'
+    )
+    (tmp_path / "v.tsx").write_text(src)
+    assert blogus(tmp_path, "fix", "--yes").exit_code == 0
+    assert (tmp_path / "v.tsx").read_text() == src
