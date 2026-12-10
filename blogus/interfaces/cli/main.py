@@ -466,6 +466,10 @@ def verify_cmd(against="local", path=None, out=None):
 
     Checks every locked prompt file, skill, instruction file and LLM call,
     and reports new ones that are not locked yet. Run it in CI.
+
+    \b
+    GitHub Actions:  - uses: agentskillspro/blogus@v0
+    Anywhere else:   uvx blogus verify   (exit 1 fails the job)
     """
     cfg = ops.project(path)
     if against == "cloud":
