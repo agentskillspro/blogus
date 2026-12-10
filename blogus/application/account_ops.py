@@ -209,6 +209,18 @@ def push(cfg: Config, dry_run: bool = False) -> Result:
             next=cfg.cmd("lock"),
         )
         return Result("push", {}, [finding], [cfg.cmd("lock")])
+    # The API's limits (asp-blogus): refuse here with a clear message rather than upload and fail.
+    too_big = (
+        len(fresh["entries"]) > 5000
+        or len(hashing.canonical_json(fresh)) > 1_000_000
+        or any(len(e.get("files", {})) > 2000 for e in fresh["entries"].values())
+    )
+    if too_big:
+        raise InvalidInput(
+            "prompts.lock is larger than AgentSkillsPro accepts (5,000 entries, 2,000 files per skill, 1 MB)",
+            next=["exclude generated folders with scan.exclude in .blogus/config.yaml"],
+            code="lock_too_large",
+        )
     payload = {
         "lock": fresh,
         "lock_sha256": hashing.json_sha256(fresh),

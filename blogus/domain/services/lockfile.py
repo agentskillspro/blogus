@@ -69,8 +69,7 @@ def _label(value, max_len: int) -> bool:
     return (
         isinstance(value, str)
         and 0 < len(value) <= max_len
-        and "\n" not in value
-        and "\r" not in value
+        and not any(ch in value for ch in "\n\r\0")
     )
 
 
