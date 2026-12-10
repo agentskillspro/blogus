@@ -26,8 +26,8 @@ question: did any prompt this repo ships change without review?
   and a `next` list (`--help` stays plain text; `mcp` speaks JSON-RPC). Exit
   codes: 0 ok, 1 error findings, 2 error, 130 interrupted.
 - `blogus mcp`: an MCP server for Claude Code, Codex and other agents.
-- `skills/blogus/SKILL.md`, a GitHub Action (`agentskillspro/blogus@v0`) and a
-  pre-commit hook.
+- `skills/blogus/SKILL.md`, a GitHub Action (`agentskillspro/blogus@v0`, listed
+  on GitHub Marketplace as "blogus verify") and a pre-commit hook.
 - `verify --format github` (annotations plus job summary) and `lock --check`.
 - `blogus.load_prompt(name, verify=True, **vars)` for application code.
 - Optional AgentSkillsPro account: `login`, `logout`, `whoami`, `push` (lock
