@@ -37,7 +37,7 @@ from blogus.shared.exceptions import (
     NotFound,
 )
 
-PRUF = "npx @agentskillspro/pruf"
+PRUF = "npx -y @agentskillspro/pruf"
 DOCS = "https://blogus.agentskillspro.com/docs/"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 PROVIDER_KEYS = (

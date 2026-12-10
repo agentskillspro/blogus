@@ -4,47 +4,75 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+
   test:
-    runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@v6
         with:
-          version: "latest"
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - run: uv run pytest
 
-      - name: Set up Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
-
-      - name: Install dependencies
-        run: uv sync
-
-      - name: Run tests
-        run: uv run pytest
-
-  verify-prompts:
+  # blogus locks its own prompts and agent skill.
+  dogfood:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run blogus verify --format github
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-        with:
-          version: "latest"
+  # The action's default version must be the version being developed, so
+  # pinning the action pins the CLI it runs.
+  versions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: action.yml default matches blogus/__init__.py
+        run: |
+          pkg=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' blogus/__init__.py)
+          action=$(awk '/^  version:/{f=1} f && /default:/{gsub(/[" ]/,"",$2); print $2; exit}' action.yml)
+          echo "package=$pkg action=$action"
+          test -n "$pkg" && test "$pkg" = "$action"
 
-      - name: Set up Python
-        run: uv python install 3.11
-
-      - name: Install dependencies
-        run: uv sync
-
-      - name: Verify prompt lock file
-        run: uv run blogus verify
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+      - name: Smoke-test the wheel in a clean environment
+        run: |
+          uv venv /tmp/smoke
+          uv pip install --python /tmp/smoke/bin/python dist/*.whl
+          /tmp/smoke/bin/blogus --version
+          cp -r tests/fixtures/project /tmp/project
+          /tmp/smoke/bin/blogus lock --path /tmp/project
+          /tmp/smoke/bin/blogus verify --path /tmp/project
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+            | /tmp/smoke/bin/blogus mcp | grep -q '"serverInfo"'

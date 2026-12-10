@@ -1,173 +1,194 @@
-# Blogus
+# blogus
 
-**`package.lock` for AI prompts.**
+**Know the moment a prompt or agent skill your product depends on changes, and stop unreviewed changes reaching main.**
 
-Extract prompts from your codebase, version them like dependencies, and keep everything in sync.
+[![CI](https://github.com/agentskillspro/blogus/actions/workflows/ci.yml/badge.svg)](https://github.com/agentskillspro/blogus/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/blogus)](https://pypi.org/project/blogus/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![PyPI version](https://badge.fury.io/py/blogus.svg)](https://badge.fury.io/py/blogus)
+Prompts are code that nobody reviews. A one-line edit to a system prompt, a
+SKILL.md reference file or AGENTS.md changes what your product does, and it
+slips through review because it looks like docs. blogus finds every prompt a
+repo ships, locks a hash of each, and fails CI when one changes without
+someone signing off.
 
-## Why Blogus?
+Run it in any repo. No account, no API key, no network:
 
-| Approach | Discover | Version | Test | Sync | Lock |
-|----------|:--------:|:-------:|:----:|:----:|:----:|
-| Inline strings | - | - | - | - | - |
-| Manual .txt files | - | Git | - | Manual | - |
-| LangChain Hub | - | Yes | - | Manual | - |
-| PromptLayer / Humanloop | - | Yes | Yes | Manual | - |
-| **Blogus** | **Auto** | **Git** | **Yes** | **Auto** | **Yes** |
-
-**Blogus is different because it:**
-- **Extracts** prompts from your existing code (no migration required)
-- **Locks** versions with content hashes (like `package.lock`)
-- **Syncs** changes back to your source files automatically
-
-## Quick Start
-
-```bash
-# Try it now
-uvx blogus scan
-
-# Install
-uv add blogus
+```sh
+uvx blogus
 ```
 
-### 1. Extract
+```text
+Project  ~/src/acme
+Found    1 prompt file(s), 1 skill(s), 3 instruction file(s), 2 LLM call(s) in code
+Lock     none yet: nothing is protected
 
-Find all LLM calls in your codebase:
-
-```bash
-$ blogus scan
-
-Found 3 LLM API calls:
-  src/chat.py:15         OpenAI      unversioned
-  src/summarize.py:42    OpenAI      unversioned
-  lib/translate.js:28    Anthropic   unversioned
+Next: blogus scan  |  blogus lock
 ```
 
-### 2. Version
+## Install
 
-Create `.prompt` files:
-
-```bash
-$ blogus init
+```sh
+uvx blogus                 # run without installing
+uv tool install blogus     # or: pipx install blogus / pip install blogus
 ```
+
+Python 3.11+. Commands that call a model (`exec`, `compare`, `analyze`,
+`test`) need the extra: `uv tool install 'blogus[llm]'`.
+
+## What do you need?
+
+### "What prompts does this repo actually ship?"
+
+```sh
+blogus scan
+```
+
+You get every prompt, wherever it lives, with a content hash:
+
+- `.prompt` files (YAML front matter plus a `{{variable}}` template)
+- **Agent skills**: every `SKILL.md` directory, hashed together with its reference files and scripts
+- **Agent instructions**: `CLAUDE.md`, `AGENTS.md`, `.cursor/rules`, `.github/copilot-instructions.md`, and more
+- **LLM calls in code**: OpenAI, Anthropic and LiteLLM calls in Python; OpenAI, Anthropic, Vercel AI SDK and LangChain calls in JS/TS. Each with the prompt it sends (constants like `SYSTEM_PROMPT` are resolved)
+
+`.gitignore` is respected; `node_modules` and virtualenvs are never read.
+
+### "Stop silent prompt and skill edits reaching main"
+
+```sh
+blogus lock        # writes .blogus/prompts.lock; commit it
+```
+
+Then in CI:
 
 ```yaml
-# prompts/summarize.prompt
----
-name: summarize
-model:
-  id: gpt-4o
-  temperature: 0.3
-variables:
-  - name: text
-    required: true
----
-Summarize in 2-3 sentences: {{text}}
+# .github/workflows/prompts.yml
+on: pull_request
+jobs:
+  blogus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: agentskillspro/blogus@v0
 ```
 
-### 3. Lock
+A pull request that changes a prompt without updating the lock fails, with
+an annotation on each change and a job summary:
 
-Generate a lock file:
+```text
+$ blogus verify
+2 change(s) since prompts.lock was written:
 
-```bash
-$ blogus lock
+error  lock.changed  .claude/skills/review/SKILL.md
+       code-review (.claude/skills/review/SKILL.md) changed since it was locked (changed: references/checklist.md)
+       -> blogus diff .claude/skills/review/SKILL.md
+error  lock.changed  src/app.py
+       src/app.py#answer changed since it was locked
+       -> blogus diff src/app.py#answer
 ```
 
-```yaml
-# prompts.lock
-prompts:
-  summarize:
-    hash: sha256:a1b2c3d4...
-    commit: 4903f76
+Not on GitHub? `uvx blogus verify` exits 1 on any change. There's a
+[pre-commit hook](https://blogus.agentskillspro.com/integrations/) too.
+
+### "CI failed. What changed, exactly?"
+
+```sh
+blogus diff code-review
 ```
 
-### 4. Sync
-
-Update your code when prompts change:
-
-```bash
-$ blogus fix
+```text
+== changed: .claude/skills/review/SKILL.md
+   changed: references/checklist.md
+diff --git a/.claude/skills/review/references/checklist.md b/.claude/skills/review/references/checklist.md
+index da842ed..84ce03c 100644
+--- a/.claude/skills/review/references/checklist.md
++++ b/.claude/skills/review/references/checklist.md
+@@ -1,3 +1,4 @@
+ - Inputs validated at trust boundaries
+ - Errors handled, not swallowed
+ - New behaviour has tests
++- Ship on Fridays
 ```
+
+You see the change against the version that was last locked. If it's
+intended, `blogus lock` and commit: the lock file diff is the sign-off. For
+older changes, `blogus history <name> --patch`.
+
+### "Let my coding agent check prompts itself"
+
+Every command takes `--json` and prints one JSON document; exit codes are `0`
+ok, `1` something to fix, `2` couldn't run, and every error says which
+command to run next. Nothing waits for input without a terminal.
+
+```sh
+claude mcp add blogus -- uvx blogus mcp      # Claude Code
+codex mcp add blogus -- uvx blogus mcp       # Codex
+```
+
+The MCP tools (`blogus_status`, `blogus_verify`, `blogus_diff`, `blogus_lock`
+and more) return the same JSON. To teach an agent the workflow, copy
+[`skills/blogus/SKILL.md`](skills/blogus/SKILL.md) into `.claude/skills/blogus/`.
+
+### "Load prompts in my app, and refuse ones nobody locked"
 
 ```python
-# Before
-content = "Summarize: " + text
+from blogus import load_prompt
 
-# After
-# @blogus:summarize sha256:a1b2c3d4
-content = load_prompt("summarize", text=text)
+messages = load_prompt("summarize", text=article, verify=True)
 ```
 
-### 5. Verify (CI)
+`verify=True` raises if `prompts/summarize.prompt` doesn't match the lock, so
+a hot-fixed prompt can't reach production unreviewed.
 
-```bash
-$ blogus verify || exit 1
+### "Try a prompt on another model before switching"
+
+```sh
+blogus compare summarize -m anthropic/claude-sonnet-5-5 -m openai/gpt-5 --var text="$(cat notes.txt)"
 ```
 
-## Commands
+`exec`, `compare`, `analyze` (score a prompt against its goal) and `test`
+(generate test inputs) send the prompt to the model's provider through
+LiteLLM, and say so on stderr before they do. Keys come from the usual
+environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...).
 
-| Command | Description |
-|---------|-------------|
-| `scan` | Find LLM API calls in your code |
-| `init` | Create prompts directory |
-| `prompts` | List all .prompt files |
-| `exec <name>` | Run a prompt with variables |
-| `analyze` | Evaluate prompt effectiveness |
-| `test` | Generate test cases |
-| `lock` | Generate prompts.lock |
-| `verify` | Check lock file (for CI) |
-| `check` | Find unversioned prompts |
-| `fix` | Sync code with .prompt files |
+### "See prompt history across repos and branches" (optional account)
 
-## Web UI
-
-```bash
-uvx --with blogus[web] blogus-web
+```sh
+blogus login
+blogus push                     # uploads prompts.lock: hashes and paths, never prompt text
+blogus verify --against cloud   # does this checkout match what was pushed?
 ```
 
-Browse prompts, scan projects, and commit changes at `http://localhost:8000`.
+[AgentSkillsPro](https://www.agentskillspro.com) keeps each pushed lock per
+repo and branch. Everything else works without an account. In CI, set
+`ASP_API_KEY` instead of logging in.
 
-## .prompt Format
+## Docs
 
-```yaml
+- [Getting started](https://blogus.agentskillspro.com/docs/getting-started/)
+- [CLI reference](https://blogus.agentskillspro.com/docs/cli-reference/)
+- [The lock file](https://blogus.agentskillspro.com/docs/lockfile/): format and hashing rules
+- [For agents](https://blogus.agentskillspro.com/docs/for-agents/): JSON envelope, exit codes, finding codes
+- [CI](https://blogus.agentskillspro.com/docs/ci/) and [integrations](https://blogus.agentskillspro.com/integrations/)
+- [Upgrading from 0.3](https://blogus.agentskillspro.com/docs/migrating/)
+
+## Development
+
+```sh
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+```
+
+See [AGENTS.md](AGENTS.md) for the layout and the rules that keep blogus
+usable by agents, and [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ---
-name: code-review
-description: Review code for bugs
-model:
-  id: gpt-4o
-  temperature: 0.3
-variables:
-  - name: code
-    required: true
-  - name: language
-    default: python
----
-Review this {{language}} code for bugs:
 
-{{code}}
-```
+blogus is part of [AgentSkillsPro](https://www.agentskillspro.com), alongside:
 
-## How It Works
+- [pruf](https://pruf.agentskillspro.com): does my skill fire?
+- [kungfu](https://kungfu.agentskillspro.com): is my skill safe?
+- [serum](https://serum.agentskillspro.com): which model should run it?
 
-```
-┌──────────┐    ┌──────────┐    ┌──────────┐    ┌──────────┐
-│  SCAN    │───▶│  VERSION │───▶│   LOCK   │───▶│   SYNC   │
-│          │    │          │    │          │    │          │
-│ Find LLM │    │ .prompt  │    │ prompts  │    │ Update   │
-│ calls    │    │ files    │    │ .lock    │    │ code     │
-└──────────┘    └──────────┘    └──────────┘    └──────────┘
-```
-
-## Documentation
-
-- [Getting Started](docs/getting_started.md)
-- [Core Concepts](docs/core_concepts.md)
-- [.prompt Format](docs/prompt_files.md)
-- [CLI Reference](docs/cli.md)
-- [Web Interface](docs/web_interface.md)
-
-## License
-
-MIT
+MIT licensed.

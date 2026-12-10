@@ -1,104 +1,39 @@
-# Contributing to Blogus
+# Contributing to blogus
 
-Thank you for your interest in contributing to Blogus! We welcome contributions from the community to help improve this tool for everyone.
+Thanks for helping. Bugs and ideas go in
+[GitHub issues](https://github.com/agentskillspro/blogus/issues); security
+problems go through [SECURITY.md](SECURITY.md) instead.
 
-## How to Contribute
+## Bug reports
 
-### Reporting Bugs
+Include the command, `blogus --version`, your OS and Python version, and the
+output of the failing command with `--json` (remove anything private). A
+minimal repo that reproduces the problem is the fastest route to a fix.
 
-If you find a bug in Blogus, please open an issue on our [GitHub issue tracker](https://github.com/terraprompt/blogus/issues) with the following information:
+## Code
 
-1. A clear and descriptive title
-2. A detailed description of the problem
-3. Steps to reproduce the issue
-4. Expected behavior vs. actual behavior
-5. Your environment information (OS, Python version, etc.)
-
-### Suggesting Enhancements
-
-We welcome suggestions for new features or improvements to existing functionality. Please open an issue on our GitHub repository with:
-
-1. A clear and descriptive title
-2. A detailed explanation of the proposed enhancement
-3. The problem this enhancement would solve
-4. Any implementation ideas you might have
-
-### Code Contributions
-
-To contribute code to Blogus, please follow these steps:
-
-1. Fork the repository
-2. Create a new branch for your feature or bug fix
-3. Make your changes
-4. Add tests if applicable
-5. Ensure all tests pass
-6. Commit your changes with a clear commit message
-7. Push your branch to your fork
-8. Open a pull request
-
-## Development Setup
-
-1. Clone your fork of the repository:
-   ```bash
-   git clone https://github.com/your-username/blogus.git
-   cd blogus
-   ```
-
-2. Create a virtual environment:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   ```
-
-3. Install the package in development mode:
-   ```bash
-   pip install -e .[dev]
-   ```
-
-4. Install pre-commit hooks:
-   ```bash
-   pre-commit install
-   ```
-
-## Code Style
-
-We follow the [PEP 8](https://pep8.org/) style guide for Python code. Please ensure your code adheres to these standards.
-
-## Testing
-
-All contributions should include appropriate tests. We use pytest for testing. To run the tests:
-
-```bash
-pytest
+```sh
+git clone https://github.com/agentskillspro/blogus && cd blogus
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+uv run blogus verify
 ```
 
-To run tests with coverage:
+[AGENTS.md](AGENTS.md) describes the layout and the rules every change must
+keep: stdout is the result only, `--json` prints one envelope, exit codes are
+0/1/2, nothing waits for input without a terminal, and prompt text never goes
+into the lock file or to the network.
 
-```bash
-pytest --cov=blogus
-```
+Pull requests:
 
-## Documentation
+- One change per pull request, with tests. `uv run pytest` must pass with no
+  network and no provider keys.
+- New commands go in `COMMAND_GROUPS` (`blogus/interfaces/cli/help.py`) and the
+  docs site's CLI reference.
+- Finding and error codes are a public API: add new ones, don't rename.
+- Changes to hashing must keep `tests/vectors/lock_hash.json` passing; add
+  vectors for new cases, never edit existing ones.
+- Add a line to `CHANGELOG.md` under the unreleased version.
 
-Please ensure that your contributions include appropriate documentation updates. This includes:
-
-1. Docstrings for new functions and classes
-2. Updates to README.md if functionality changes
-3. Comments in complex code sections
-
-## Pull Request Guidelines
-
-When submitting a pull request, please:
-
-1. Include a clear and descriptive title
-2. Provide a detailed description of the changes
-3. Reference any related issues
-4. Ensure all tests pass
-5. Follow the existing code style
-6. Keep changes focused and atomic
-
-## Questions?
-
-If you have any questions about contributing, feel free to open an issue or contact the maintainers directly.
-
-Thank you for helping make Blogus better!
+By contributing you agree your work is released under the [MIT license](LICENSE).

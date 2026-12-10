@@ -1,0 +1,47 @@
+name: blogus
+description: Fail the pull request when a prompt, agent skill or AGENTS.md changes without updating prompts.lock. Annotates each change.
+author: AgentSkillsPro
+branding:
+  icon: lock
+  color: purple
+
+inputs:
+  path:
+    description: Project directory (the one containing .blogus/).
+    default: "."
+  # The default is the blogus release this copy of the action shipped with, so
+  # pinning the action (@v0.4.0, @<sha>) also pins the CLI it runs. CI and the
+  # release preflight fail if it differs from blogus/__init__.py.
+  version:
+    description: >
+      blogus version from PyPI. Defaults to the version released with this
+      action; "latest" for the newest on PyPI, or "source" to run this
+      checkout of the action.
+    default: "0.4.0"
+  against:
+    description: '"local" checks .blogus/prompts.lock; "cloud" also needs api-key and checks the lock last pushed to AgentSkillsPro.'
+    default: "local"
+  api-key:
+    description: AgentSkillsPro API key, only for against=cloud. Pass it from a secret.
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v6
+
+    - name: Verify prompts
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        INPUT_PATH: ${{ inputs.path }}
+        AGAINST: ${{ inputs.against }}
+        ASP_API_KEY: ${{ inputs.api-key }}
+      run: |
+        case "$VERSION" in
+          source) cmd=(uv run --quiet --project "$GITHUB_ACTION_PATH" blogus) ;;
+          latest) cmd=(uvx --quiet blogus) ;;
+          *)      cmd=(uvx --quiet --from "blogus==$VERSION" blogus) ;;
+        esac
+        "${cmd[@]}" verify --path "$INPUT_PATH" --against "$AGAINST" --format github

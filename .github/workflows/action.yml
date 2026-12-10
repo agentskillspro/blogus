@@ -1,0 +1,45 @@
+name: Action
+
+# Runs this repository's action against itself: a locked project passes,
+# the same project with an edited skill fails.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  passes-when-locked:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lock the sample project
+        run: |
+          cp -r tests/fixtures/project "$RUNNER_TEMP/project"
+          pipx run --spec . blogus lock --path "$RUNNER_TEMP/project"
+      - uses: ./
+        with:
+          version: source
+          path: ${{ runner.temp }}/project
+
+  fails-when-a-skill-changes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lock, then edit a skill
+        run: |
+          cp -r tests/fixtures/project "$RUNNER_TEMP/project"
+          pipx run --spec . blogus lock --path "$RUNNER_TEMP/project"
+          echo "- Ship on Fridays" >> "$RUNNER_TEMP/project/.claude/skills/review/references/checklist.md"
+      - id: blogus
+        uses: ./
+        continue-on-error: true
+        with:
+          version: source
+          path: ${{ runner.temp }}/project
+      - name: The action must have failed and explained why
+        run: |
+          test "${{ steps.blogus.outcome }}" = "failure"
+          grep -q "prompt change(s) not in prompts.lock" "$GITHUB_STEP_SUMMARY"

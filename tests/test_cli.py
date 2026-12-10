@@ -364,3 +364,11 @@ def test_offline_commands_do_not_import_heavy_or_network_modules(project):
         [sys.executable, "-c", code], cwd=project, capture_output=True, text=True, timeout=30
     )
     assert r.stderr.strip().endswith("IMPORTED:"), r.stderr
+
+
+def test_action_default_version_matches_package():
+    import re
+
+    action = (Path(__file__).parent.parent / "action.yml").read_text()
+    match = re.search(r'^  version:\n(?:    .*\n)*?    default: "([^"]+)"', action, re.M)
+    assert match and match.group(1) == __version__

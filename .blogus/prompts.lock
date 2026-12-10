@@ -1,5 +1,11 @@
 {
   "entries": {
+    "AGENTS.md": {
+      "kind": "agent-instructions",
+      "path": "AGENTS.md",
+      "sha256": "253c58b61ffbcd9501f509d837858fb6527d2048853ed0baf2e49ff3d0a1a9d3",
+      "tool": "generic"
+    },
     "prompts/code-review.prompt": {
       "kind": "prompt-file",
       "name": "code-review",
@@ -17,6 +23,15 @@
       "name": "summarize",
       "path": "prompts/summarize.prompt",
       "sha256": "9a2d948ded225b36051fe4c9bc9a5315bee2812cbe20aab377de67fb557e005a"
+    },
+    "skills/blogus/SKILL.md": {
+      "files": {
+        "SKILL.md": "5b16f5bc3f53e700a07087761c45269e2bbce2042cb7e18c1c83aa76b2d666ee"
+      },
+      "kind": "skill",
+      "name": "blogus",
+      "path": "skills/blogus/SKILL.md",
+      "sha256": "16025c271c44664adf10c706400e097c87f7b0382d1e2a26899e9b6fe667ffda"
     }
   },
   "generator": "blogus/0.4.0",
