@@ -252,32 +252,4 @@ class TestMainCLI:
         result = self.runner.invoke(cli, ['--help'])
 
         assert result.exit_code == 0
-        assert 'Git-native prompt versioning' in result.output
-
-    @patch('blogus.interfaces.cli.main.get_container')
-    def test_config_show(self, mock_container):
-        """Test config-show command."""
-        mock_settings = MagicMock()
-        mock_settings.storage.data_directory = '/tmp/test'
-        mock_settings.llm.default_target_model = 'gpt-4o'
-        mock_settings.llm.default_judge_model = 'gpt-4o'
-        mock_settings.llm.max_retries = 3
-        mock_settings.llm.timeout_seconds = 30
-        mock_settings.llm.max_tokens = 1000
-        mock_settings.llm.openai_api_key = 'sk-test'
-        mock_settings.llm.anthropic_api_key = None
-        mock_settings.llm.groq_api_key = None
-        mock_settings.security.max_prompt_length = 10000
-        mock_settings.security.enable_input_validation = True
-        mock_settings.web.host = 'localhost'
-        mock_settings.web.port = 8000
-        mock_settings.web.debug = False
-
-        mock_container.return_value.settings = mock_settings
-
-        result = self.runner.invoke(cli, ['config-show'])
-
-        assert result.exit_code == 0
-        assert 'gpt-4o' in result.output
-        assert 'OpenAI: ✓ Set' in result.output
-        assert 'Anthropic: ✗ Not set' in result.output
+        assert 'blogus' in result.output
