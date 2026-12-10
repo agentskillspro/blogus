@@ -67,6 +67,11 @@ def _is_junk(rel_in_skill: str) -> bool:
     )
 
 
+def _is_blogus_state(rel: str) -> bool:
+    """blogus's own files (config, lock) are never part of a skill."""
+    return rel.startswith(".blogus/") or "/.blogus/" in rel
+
+
 def find_skills(files: list[str]) -> list[SkillFile]:
     """Skills among `files` (sorted relative paths), with the files of each."""
     skills = []
@@ -78,7 +83,7 @@ def find_skills(files: list[str]) -> list[SkillFile]:
         members = [
             f[len(prefix) :]
             for f in files
-            if f.startswith(prefix) and not _is_junk(f[len(prefix) :])
+            if f.startswith(prefix) and not _is_junk(f[len(prefix) :]) and not _is_blogus_state(f)
         ]
         skills.append(SkillFile(path=rel, directory=directory, files=sorted(members)))
     return skills

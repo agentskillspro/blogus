@@ -12,9 +12,17 @@ Anything else is hashed as raw bytes. No Unicode normalization.
 
 A file's hash is the lowercase hex SHA-256 of its canonical bytes.
 
-A directory (a skill) hashes to the SHA-256 of one line per file,
-`"<file sha256>  <relative path>\\n"`, sorted by relative POSIX path, which is
-`sha256sum` output for the canonical files.
+A directory (a skill) hashes to the SHA-256 of the UTF-8 bytes of one line
+per file, `"<file sha256>  <relative path>\\n"`, sorted by path (UTF-8 byte
+order). Paths are relative, use "/" and contain no CR, LF, empty, "." or ".."
+segments; files whose names break these rules are never part of a skill (blogus
+reports them), so the line encoding is unambiguous. Paths are written as is:
+this is not `sha256sum`'s escaped output format.
+
+Lock JSON is serialized with sorted keys, two-space indent, "," between items
+and ": " after keys (no trailing spaces), non-ASCII as UTF-8 (control
+characters as \\uXXXX, lowercase hex), and a trailing newline. Locks hold only
+strings, integers and objects (no floats, booleans or null).
 """
 
 import hashlib
@@ -57,8 +65,22 @@ def hash_text(text: str) -> str:
     return hash_bytes(text.encode("utf-8"))
 
 
+def valid_member_path(path: str) -> bool:
+    """Whether a relative path may be part of a skill tree hash."""
+    if not path or path.startswith("/") or "\r" in path or "\n" in path or "\\" in path:
+        return False
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:  # undecodable file name (surrogate escapes)
+        return False
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
 def tree_hash(files: dict[str, str]) -> str:
     """Hash of a directory from {relative posix path: file sha256}."""
+    bad = [p for p in files if not valid_member_path(p)]
+    if bad:
+        raise ValueError(f"paths not allowed in a tree hash: {bad!r}")
     lines = "".join(f"{files[path]}  {path}\n" for path in sorted(files))
     return sha256_hex(lines.encode("utf-8"))
 

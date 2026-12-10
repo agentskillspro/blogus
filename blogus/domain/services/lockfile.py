@@ -20,13 +20,13 @@ next `blogus lock`, which always writes version 2.
 """
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from blogus import __version__
 from blogus.domain.services import hashing
 from blogus.domain.services.detection_engine import Artifact, ScanResult
-from blogus.domain.services.prompt_parser import PromptParseError, PromptParser
 from blogus.shared.exceptions import LockInvalid, LockMissing
 
 LOCK_VERSION = 2
@@ -58,6 +58,75 @@ def render(lock: dict) -> str:
     return hashing.canonical_json(lock)
 
 
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+TOP_KEYS = {"entries", "generator", "hash", "version"}
+KINDS = ("prompt-file", "skill", "agent-instructions", "code")
+MAX_LABEL = 200
+MAX_PATH = 1024
+
+
+def _label(value, max_len: int) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= max_len
+        and "\n" not in value
+        and "\r" not in value
+    )
+
+
+def validate(data: dict) -> str | None:
+    """Why `data` is not a valid v2 lock, or None. The same allow-list as the API."""
+    unknown = set(data) - TOP_KEYS
+    if unknown:
+        return f"unknown key {sorted(unknown)[0]!r}"
+    if data.get("hash") != "sha256":
+        return 'hash must be "sha256"'
+    if not _label(data.get("generator"), MAX_LABEL):
+        return "generator must be a short string"
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        return "entries must be an object"
+    for entry_id, e in entries.items():
+        where = f"entries[{entry_id!r}]"
+        if not _label(entry_id, MAX_PATH):
+            return f"{where}: invalid id"
+        if not isinstance(e, dict):
+            return f"{where} must be an object"
+        extra = set(e) - ENTRY_KEYS
+        if extra:
+            return f"{where}: unknown key {sorted(extra)[0]!r}"
+        if e.get("kind") not in KINDS:
+            return f"{where}.kind must be one of {', '.join(KINDS)}"
+        if not _label(e.get("path"), MAX_PATH):
+            return f"{where}.path must be a path"
+        if not isinstance(e.get("sha256"), str) or not HEX64.match(e["sha256"]):
+            return f"{where}.sha256 must be 64 lowercase hex characters"
+        for key in ("name", "tool", "api", "symbol"):
+            if key in e and not _label(e[key], MAX_LABEL):
+                return f"{where}.{key} must be a short single-line string"
+        if "files" in e:
+            files = e["files"]
+            if e["kind"] != "skill" or not isinstance(files, dict):
+                return f"{where}.files is only allowed on skills, as an object"
+            for name, sha in files.items():
+                if (
+                    not hashing.valid_member_path(name)
+                    or not isinstance(sha, str)
+                    or not HEX64.match(sha)
+                ):
+                    return f"{where}.files[{name!r}] is invalid"
+        if "span" in e:
+            span = e["span"]
+            ok = (
+                isinstance(span, dict)
+                and set(span) == {"start_line", "end_line"}
+                and all(type(span[k]) is int and span[k] >= 0 for k in span)
+            )
+            if not ok:
+                return f"{where}.span must be {{start_line, end_line}}"
+    return None
+
+
 def load(path: Path) -> Lock:
     if not path.is_file():
         raise LockMissing(
@@ -79,27 +148,28 @@ def load(path: Path) -> Lock:
     if version == 1:
         entries = {}
         for name, info in (data.get("prompts") or {}).items():
-            if not isinstance(info, dict) or "file" not in info:
-                continue
-            entries[info["file"]] = {
+            if not isinstance(info, dict) or not isinstance(info.get("file"), str):
+                raise LockInvalid(
+                    f"{path.name} (version 1) has a malformed entry {name!r}", next=["blogus lock"]
+                )
+            # 0.3 wrote str(Path), so locks made on Windows use backslashes.
+            rel = info["file"].replace("\\", "/")
+            entries[rel] = {
                 "kind": "prompt-file",
-                "path": info["file"],
+                "path": rel,
                 "name": name,
-                "legacy_hash": info.get("content_hash", ""),
+                "legacy_hash": str(info.get("content_hash", "")),
             }
         return Lock(version=1, entries=entries, path=path, raw=data)
-    if version != LOCK_VERSION:
+    if version != LOCK_VERSION or type(version) is not int:
         raise LockInvalid(
             f"{path.name} has version {version!r}; this blogus ({__version__}) reads versions 1 and 2",
             next=["uv tool upgrade blogus", "blogus lock"],
         )
-    entries = data.get("entries")
-    if not isinstance(entries, dict) or not all(
-        isinstance(e, dict) and isinstance(e.get("sha256"), str) and isinstance(e.get("kind"), str)
-        for e in entries.values()
-    ):
-        raise LockInvalid(f"{path.name} has malformed entries", next=["blogus lock"])
-    return Lock(version=2, entries=entries, path=path, raw=data)
+    problem = validate(data)
+    if problem:
+        raise LockInvalid(f"{path.name} is not a valid lock: {problem}", next=["blogus lock"])
+    return Lock(version=2, entries=data["entries"], path=path, raw=data)
 
 
 def write(path: Path, lock: dict) -> bool:
@@ -135,6 +205,15 @@ class Change:
         return d
 
 
+LEGACY_FRONTMATTER = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+
+
+def legacy_v1_body(text: str) -> str:
+    """The prompt body exactly as blogus 0.3 hashed it for v1 locks."""
+    m = LEGACY_FRONTMATTER.match(text)
+    return text[m.end() :].strip() if m else text.strip()
+
+
 def _file_changes(locked: dict, current: dict) -> dict[str, list[str]]:
     return {
         "changed": sorted(f for f in locked.keys() & current.keys() if locked[f] != current[f]),
@@ -149,7 +228,6 @@ def compare(lock: Lock, scan: ScanResult, kinds: tuple[str, ...]) -> list[Change
     changes: list[Change] = []
 
     if lock.is_legacy:
-        parser = PromptParser()
         for entry_id, entry in lock.entries.items():
             path = scan.root / entry["path"]
             if not path.is_file():
@@ -158,8 +236,8 @@ def compare(lock: Lock, scan: ScanResult, kinds: tuple[str, ...]) -> list[Change
                 )
                 continue
             try:
-                body = parser.parse_string(path.read_text(encoding="utf-8")).content
-            except (PromptParseError, UnicodeDecodeError):
+                body = legacy_v1_body(path.read_text(encoding="utf-8"))
+            except UnicodeDecodeError:
                 body = None
             now = hashing.legacy_v1_hash(body) if body is not None else ""
             if now != entry.get("legacy_hash"):
@@ -195,7 +273,11 @@ def compare(lock: Lock, scan: ScanResult, kinds: tuple[str, ...]) -> list[Change
                     locked=entry["sha256"],
                 )
             )
-        elif artifact.sha256 != entry["sha256"]:
+        elif artifact.sha256 != entry["sha256"] or (
+            artifact.files is not None
+            and isinstance(entry.get("files"), dict)
+            and artifact.files != entry["files"]
+        ):
             files = None
             if artifact.files is not None and isinstance(entry.get("files"), dict):
                 files = _file_changes(entry["files"], artifact.files)

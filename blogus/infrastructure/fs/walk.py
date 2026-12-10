@@ -11,6 +11,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from blogus.domain.services.hashing import valid_member_path
+
 # Never part of a project's prompts, even when committed.
 PRUNE_DIRS = frozenset(
     {
@@ -74,8 +76,21 @@ def _walk_files(root: Path) -> list[str]:
     return files
 
 
-def list_files(root: Path, exclude: list[str] | None = None) -> list[str]:
-    """Every file under `root` blogus should look at, sorted, relative, POSIX."""
+def discovery_mode(root: Path) -> str:
+    """ "git" when .gitignore applies, "filesystem" when only PRUNE_DIRS do."""
+    return "git" if _git_files(Path(root)) is not None else "filesystem"
+
+
+def list_files(
+    root: Path, exclude: list[str] | None = None, skipped: list[str] | None = None
+) -> list[str]:
+    """Every file under `root` blogus should look at, sorted, relative, POSIX.
+
+    Outside a git work tree .gitignore is not read: only PRUNE_DIRS and
+    `exclude` apply. Files whose names can't be represented unambiguously
+    (CR/LF, backslashes, undecodable bytes) are left out and appended to
+    `skipped`.
+    """
     root = Path(root)
     candidates = _git_files(root)
     if candidates is None:
@@ -87,6 +102,10 @@ def list_files(root: Path, exclude: list[str] | None = None) -> list[str]:
         if any(p in PRUNE_DIRS for p in parts[:-1]):
             continue
         if patterns and _excluded(rel, patterns):
+            continue
+        if not valid_member_path(rel):
+            if skipped is not None:
+                skipped.append(rel)
             continue
         # git lists tracked files that were deleted from the work tree.
         if not (root / rel).is_file():
