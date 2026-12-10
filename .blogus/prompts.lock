@@ -1,23 +1,51 @@
 {
-  "version": 1,
-  "prompts": {
-    "sql-generator": {
-      "version": 1,
-      "content_hash": "a5396450c45b34a5",
-      "commit_sha": "e6bb793cbc225688216fa2ce032527d86d6ad6dd",
-      "file": "prompts/sql-generator.prompt"
+  "entries": {
+    "AGENTS.md": {
+      "kind": "agent-instructions",
+      "path": "AGENTS.md",
+      "sha256": "9d3938d65e764697714dc16ebc83f3191f59e4986acc5a5d1026ea1447aa3742",
+      "tool": "generic"
     },
-    "code-review": {
-      "version": 1,
-      "content_hash": "b3be6d10cd7dbcd3",
-      "commit_sha": "e6bb793cbc225688216fa2ce032527d86d6ad6dd",
-      "file": "prompts/code-review.prompt"
+    "blogus/infrastructure/llm/runner.py#chat": {
+      "api": "litellm",
+      "kind": "code",
+      "path": "blogus/infrastructure/llm/runner.py",
+      "sha256": "cdee7e47ed43b141b22055586e05a760d6fe9755a8ee59204412d093471a569e",
+      "span": {
+        "end_line": 73,
+        "start_line": 73
+      },
+      "symbol": "chat"
     },
-    "summarize": {
-      "version": 1,
-      "content_hash": "e4aefaacf93cd3c2",
-      "commit_sha": "e6bb793cbc225688216fa2ce032527d86d6ad6dd",
-      "file": "prompts/summarize.prompt"
+    "prompts/code-review.prompt": {
+      "kind": "prompt-file",
+      "name": "code-review",
+      "path": "prompts/code-review.prompt",
+      "sha256": "f8b54f3290d994c6f743125743739b05bfc19dea2779eecd3f7870d4ae7cc47c"
+    },
+    "prompts/sql-generator.prompt": {
+      "kind": "prompt-file",
+      "name": "sql-generator",
+      "path": "prompts/sql-generator.prompt",
+      "sha256": "c50ac75c8e5c90d0ecd40ce80fe22e8215cd064a14d63bfdf20ca3694820697c"
+    },
+    "prompts/summarize.prompt": {
+      "kind": "prompt-file",
+      "name": "summarize",
+      "path": "prompts/summarize.prompt",
+      "sha256": "9a2d948ded225b36051fe4c9bc9a5315bee2812cbe20aab377de67fb557e005a"
+    },
+    "skills/blogus/SKILL.md": {
+      "files": {
+        "SKILL.md": "6dbd9612bbc00ebdda7de35803a75fac6de2f8bc655bc8f177da448da4884d18"
+      },
+      "kind": "skill",
+      "name": "blogus",
+      "path": "skills/blogus/SKILL.md",
+      "sha256": "4f785e1657c8af89110e57f00eadf1d5344f7019cb0c0d484d14e8cbd5676d4a"
     }
-  }
+  },
+  "generator": "blogus/0.4.0 code/1",
+  "hash": "sha256",
+  "version": 2
 }

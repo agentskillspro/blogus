@@ -1,0 +1,47 @@
+{
+  "about": "Frozen examples of how blogus turns an LLM call into the text it hashes (hash_input) for code entries. This is blogus's own extraction format: other implementations compare code hashes, they don't recompute them. Cases are only added; a change here is a breaking change to code entries and needs a CHANGELOG note.",
+  "cases": [
+    {
+      "name": "chat-messages",
+      "language": "python",
+      "source": "import openai\nopenai.chat.completions.create(model=\"m\", messages=[{\"role\": \"system\", \"content\": \"Be brief.\"}, {\"role\": \"user\", \"content\": q}])\n",
+      "hash_input": "{\"messages\":[{\"content\":\"Be brief.\",\"role\":\"system\"},{\"content\":{\"ref\":\"q\"},\"role\":\"user\"}]}",
+      "sha256": "e60d3c35d4db039de0c593d97b3f96bdbefb0c3d55d73113a8fb01f1fe06be89"
+    },
+    {
+      "name": "constant-and-fstring",
+      "language": "python",
+      "source": "import anthropic\nSYSTEM = \"You help with billing.\"\ndef reply(q):\n    return anthropic.Anthropic().messages.create(model=\"m\", system=SYSTEM, messages=[{\"role\": \"user\", \"content\": f\"Q: {q}\"}])\n",
+      "hash_input": "{\"messages\":[{\"content\":\"Q: {q}\",\"role\":\"user\"}],\"system\":\"You help with billing.\"}",
+      "sha256": "8208af850480d28ffc263332306ed6f9ed99273f670f469c1a5578ca2a78ded6"
+    },
+    {
+      "name": "responses-content-blocks",
+      "language": "python",
+      "source": "import openai\nopenai.responses.create(model=\"m\", input=[{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"Hi\"}]}])\n",
+      "hash_input": "{\"input\":[{\"content\":[{\"text\":\"Hi\",\"type\":\"input_text\"}],\"role\":\"user\"}]}",
+      "sha256": "582d9442af3d09b690f38d371360bbbe672efd0cc1e7530dcfddd1617eb8f01d"
+    },
+    {
+      "name": "several-possible-values",
+      "language": "python",
+      "source": "import openai\ndef f(x):\n    p = \"A\"\n    if x:\n        p = \"B\"\n    return openai.chat.completions.create(messages=[{\"role\": \"user\", \"content\": p}])\n",
+      "hash_input": "{\"messages\":[{\"content\":{\"one_of\":[\"A\",\"B\"]},\"role\":\"user\"}]}",
+      "sha256": "3cccffd7b30d29988681bf312cfa95e9011ee139c9ed4bd0aaf2a6bff37f0eb1"
+    },
+    {
+      "name": "anthropic-with-constant",
+      "language": "javascript",
+      "source": "const SYSTEM_PROMPT = `Classify ${kind} tickets.`;\nawait anthropic.messages.create({\n  // routing\n  system: SYSTEM_PROMPT,\n  messages: [{ role: \"user\", content: ticket }],\n});\n",
+      "hash_input": "{\"call\":\"({ system: SYSTEM_PROMPT, messages: [{ role: \\\"user\\\", content: ticket }], })\",\"refs\":{\"SYSTEM_PROMPT\":\"Classify ${kind} tickets.\"}}",
+      "sha256": "a853eacaccae5e3ac10dd45590fccdfb798ac58c75e2bc1556ba79e0e8472dc6"
+    },
+    {
+      "name": "openai-chat",
+      "language": "javascript",
+      "source": "const r = await openai.chat.completions.create({ model: \"m\", messages: [{ role: \"user\", content: \"hi\" }] });\n",
+      "hash_input": "{\"call\":\"({ model: \\\"m\\\", messages: [{ role: \\\"user\\\", content: \\\"hi\\\" }] })\"}",
+      "sha256": "1dcc0b25d69995ff75eda423d1cded9ef736b74ad4d4897f7138a362dd6d3278"
+    }
+  ]
+}

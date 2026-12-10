@@ -1,216 +1,199 @@
-# Blogus
+# blogus
 
-**`package.lock` for AI prompts.**
+**Catch prompt and agent-skill changes in CI.**
 
-Extract prompts from your codebase, version them like dependencies, and keep everything in sync.
+[![CI](https://github.com/agentskillspro/blogus/actions/workflows/ci.yml/badge.svg)](https://github.com/agentskillspro/blogus/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/blogus)](https://pypi.org/project/blogus/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![PyPI version](https://badge.fury.io/py/blogus.svg)](https://badge.fury.io/py/blogus)
+A one-line edit to a system prompt, a SKILL.md reference file or AGENTS.md
+changes what your product does, and it's easy to miss in review. blogus is an
+open-source CLI that finds the prompts a repo ships, records a hash of each in
+a lock file, and fails your CI check when one differs from the lock. Updating
+the lock is then a visible, reviewable change.
 
-<p align="center">
-  <a href="https://blogus.skelfresearch.com"><b>Website</b></a> •
-  <a href="https://docs.skelfresearch.com/blogus">Documentation</a> •
-  <a href="https://skelfresearch.com">Skelf Research</a>
-</p>
+Run it in any repo. No account, no API key; once uv has fetched it, it works
+offline:
 
-## Why Blogus?
-
-| Approach | Discover | Version | Test | Sync | Lock |
-|----------|:--------:|:-------:|:----:|:----:|:----:|
-| Inline strings | - | - | - | - | - |
-| Manual .txt files | - | Git | - | Manual | - |
-| LangChain Hub | - | Yes | - | Manual | - |
-| PromptLayer / Humanloop | - | Yes | Yes | Manual | - |
-| **Blogus** | **Auto** | **Git** | **Yes** | **Auto** | **Yes** |
-
-**Blogus is different because it:**
-- **Extracts** prompts from your existing code (no migration required)
-- **Locks** versions with content hashes (like `package.lock`)
-- **Syncs** changes back to your source files automatically
-
-## Quick Start
-
-```bash
-# Try it now
-uvx blogus scan
-
-# Install
-uv add blogus
+```sh
+uvx blogus
 ```
 
-### 1. Extract
+![blogus in a repo: one prompt file, one skill, three instruction files and two LLM calls found, none locked yet, and the next commands to run](https://raw.githubusercontent.com/agentskillspro/blogus/main/.github/assets/status.png)
 
-Find all LLM calls in your codebase:
+## Install
 
-```bash
-$ blogus scan
-
-Found 3 LLM API calls:
-  src/chat.py:15         OpenAI      unversioned
-  src/summarize.py:42    OpenAI      unversioned
-  lib/translate.js:28    Anthropic   unversioned
+```sh
+uvx blogus                 # run without installing
+uv tool install blogus     # or: pipx install blogus / pip install blogus
 ```
 
-### 2. Version
+Python 3.11+. Commands that call a model (`exec`, `compare`, `analyze`,
+`test`) need the extra: `uv tool install 'blogus[llm]'`.
 
-Create `.prompt` files:
+## What do you need?
 
-```bash
-$ blogus init
+### "What prompts does this repo actually ship?"
+
+```sh
+blogus scan
 ```
+
+You get each prompt blogus recognises, wherever it lives, with a content hash:
+
+- `.prompt` files (YAML front matter plus a `{{variable}}` template)
+- **Agent skills**: every `SKILL.md` directory, hashed together with its reference files and scripts
+- **Agent instructions**: `CLAUDE.md`, `AGENTS.md`, `.cursor/rules`, `.github/copilot-instructions.md`, and more
+- **LLM calls in code**: OpenAI, Anthropic and LiteLLM calls in Python; OpenAI, Anthropic, Vercel AI SDK and LangChain calls in JS/TS. In Python the hash covers the arguments that carry the prompt (messages, system, input, instructions, tools, ...), following names in the same file conservatively (every value that can reach the call counts); in JS/TS it covers the call's whole argument list plus, transitively, the values assigned in the same file to the names it uses. Where blogus knows it can't follow a call (a file that doesn't parse, call-like text inside strings, very large literals), it hashes the whole file instead, so any edit there counts. Static extraction still has blind spots it can't detect (values computed in other ways, dynamic keys). Prompts built in other modules, read from config, or sent through your own wrapper functions aren't seen: keep those in `.prompt` files and use `load_prompt`. [Exact coverage and limits](https://blogus.agentskillspro.com/docs/detection/).
+
+In a git repo `.gitignore` is respected. `node_modules`, `.venv`/`venv`, `dist`, `build` and similar folders are always skipped. See [what blogus detects](https://blogus.agentskillspro.com/docs/detection/).
+
+### "Stop silent prompt and skill edits reaching main"
+
+```sh
+blogus lock        # writes .blogus/prompts.lock; commit it
+```
+
+Then in CI:
 
 ```yaml
-# prompts/summarize.prompt
----
-name: summarize
-model:
-  id: gpt-4o
-  temperature: 0.3
-variables:
-  - name: text
-    required: true
----
-Summarize in 2-3 sentences: {{text}}
+# .github/workflows/prompts.yml
+on: pull_request
+jobs:
+  blogus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: agentskillspro/blogus@v0
 ```
 
-### 3. Lock
+A pull request that changes a prompt without updating the lock fails the
+check, with an annotation on each change and a job summary. To make a person
+approve prompt changes, make the check required and put
+`.blogus/prompts.lock` in `CODEOWNERS` with code-owner review required:
 
-Generate a lock file:
+```text
+$ blogus verify
+2 change(s) since prompts.lock was written:
 
-```bash
-$ blogus lock
+error  lock.changed  .claude/skills/review/SKILL.md
+       code-review (.claude/skills/review/SKILL.md) changed since it was locked (changed: references/checklist.md)
+       -> blogus diff .claude/skills/review/SKILL.md
+error  lock.changed  src/app.py
+       src/app.py#answer changed since it was locked
+       -> blogus diff src/app.py#answer
 ```
 
-```yaml
-# prompts.lock
-prompts:
-  summarize:
-    hash: sha256:a1b2c3d4...
-    commit: 4903f76
+Not on GitHub? `uvx blogus verify` exits 1 on any unlocked change. There's a
+[pre-commit hook](https://blogus.agentskillspro.com/integrations/) too.
+
+### "CI failed. What changed, exactly?"
+
+```sh
+blogus diff code-review
 ```
 
-### 4. Sync
+```text
+== changed: .claude/skills/review/SKILL.md
+   changed: references/checklist.md
+diff --git a/.claude/skills/review/references/checklist.md b/.claude/skills/review/references/checklist.md
+index da842ed..84ce03c 100644
+--- a/.claude/skills/review/references/checklist.md
++++ b/.claude/skills/review/references/checklist.md
+@@ -1,3 +1,4 @@
+ - Inputs validated at trust boundaries
+ - Errors handled, not swallowed
+ - New behaviour has tests
++- Ship on Fridays
+```
 
-Update your code when prompts change:
+You see the change against the version that was last locked. If it's
+intended, `blogus lock` and commit: the lock file diff is what reviewers see. For
+older changes, `blogus history <name> --patch`.
 
-```bash
-$ blogus fix
+### "Let my coding agent check prompts itself"
+
+Every command takes `--json` and prints one JSON document (`--help` is plain
+text; `mcp` speaks JSON-RPC); exit codes are `0` ok, `1` errors to fix
+(warnings alone don't fail), `2` couldn't run, `130` interrupted, and errors
+name a command that helps. Nothing
+prompts without a terminal: `fix` needs `--yes`, and `-` arguments only read
+piped input.
+
+```sh
+claude mcp add blogus -- uvx blogus mcp      # Claude Code
+codex mcp add blogus -- uvx blogus mcp       # Codex
+```
+
+The MCP tools (`blogus_status`, `blogus_verify`, `blogus_diff`, `blogus_lock`
+and more) return the same JSON. To teach an agent the workflow, copy
+[`skills/blogus/SKILL.md`](skills/blogus/SKILL.md) into `.claude/skills/blogus/`.
+
+### "Load prompts in my app, and refuse ones nobody locked"
+
+```sh
+uv add blogus      # in your application's environment (the CLI install doesn't make it importable)
 ```
 
 ```python
-# Before
-content = "Summarize: " + text
+from blogus import load_prompt
 
-# After
-# @blogus:summarize sha256:a1b2c3d4
-content = load_prompt("summarize", text=text)
+messages = load_prompt("summarize", text=article, verify=True)
 ```
 
-### 5. Verify (CI)
+`verify=True` raises if `prompts/summarize.prompt` doesn't match the lock, so
+a prompt hot-fixed on a server without updating the lock isn't used.
 
-```bash
-$ blogus verify || exit 1
+### "Try a prompt on another model before switching"
+
+```sh
+blogus compare summarize -m anthropic/claude-sonnet-5-5 -m openai/gpt-5 --var text="$(cat notes.txt)"
 ```
 
-## Commands
+`exec`, `compare`, `analyze` (score a prompt against its goal) and `test`
+(generate test inputs) send the prompt to the model's provider through
+LiteLLM, and say so on stderr before they do. Keys come from the usual
+environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...).
 
-| Command | Description |
-|---------|-------------|
-| `scan` | Find LLM API calls in your code |
-| `init` | Create prompts directory |
-| `prompts` | List all .prompt files |
-| `exec <name>` | Run a prompt with variables |
-| `analyze` | Evaluate prompt effectiveness |
-| `test` | Generate test cases |
-| `lock` | Generate prompts.lock |
-| `verify` | Check lock file (for CI) |
-| `check` | Find unversioned prompts |
-| `fix` | Sync code with .prompt files |
-| `demo` | Launch interactive TUI demo |
+### "See prompt history across repos and branches" (optional account)
 
-## Web UI
-
-```bash
-uvx --with blogus[web] blogus-web
+```sh
+blogus login
+blogus push                     # uploads prompts.lock (paths, hashes, names, line numbers) + repo, branch, commit; never prompt text
+blogus verify --against cloud   # does this checkout match what was pushed?
 ```
 
-Browse prompts, scan projects, and commit changes at `http://localhost:8000`.
+[AgentSkillsPro](https://www.agentskillspro.com) keeps each pushed lock per
+repo and branch. Everything else works without an account. In CI, set
+`ASP_API_KEY` instead of logging in.
 
-## Interactive Demo
+## Docs
 
-Experience Blogus with an interactive terminal demo - perfect for presentations and learning.
+- [Getting started](https://blogus.agentskillspro.com/docs/getting-started/)
+- [CLI reference](https://blogus.agentskillspro.com/docs/cli-reference/)
+- [The lock file](https://blogus.agentskillspro.com/docs/lockfile/): format and hashing rules
+- [For agents](https://blogus.agentskillspro.com/docs/for-agents/): JSON envelope, exit codes, finding codes
+- [CI](https://blogus.agentskillspro.com/docs/ci/) and [integrations](https://blogus.agentskillspro.com/integrations/)
+- [Upgrading from 0.3](https://blogus.agentskillspro.com/docs/migrating/)
 
-```bash
-# Install with TUI support
-uv add blogus[tui]
+## Development
 
-# Launch the demo
-blogus demo
+```sh
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
 ```
 
-The demo walks through:
-- **Scan** - Live detection of prompts in a sample project
-- **Analyze** - LLM-powered effectiveness scoring
-- **Compare** - Side-by-side multi-model output
-- **Fix Workflow** - Check/Fix/Lock/Verify in action
-
-Options:
-```bash
-blogus demo --speed slow     # Slower animations for talks
-blogus demo -p ./my-project  # Demo with your own project
-```
-
-## .prompt Format
-
-```yaml
----
-name: code-review
-description: Review code for bugs
-model:
-  id: gpt-4o
-  temperature: 0.3
-variables:
-  - name: code
-    required: true
-  - name: language
-    default: python
----
-Review this {{language}} code for bugs:
-
-{{code}}
-```
-
-## How It Works
-
-```
-┌──────────┐    ┌──────────┐    ┌──────────┐    ┌──────────┐
-│  SCAN    │───▶│  VERSION │───▶│   LOCK   │───▶│   SYNC   │
-│          │    │          │    │          │    │          │
-│ Find LLM │    │ .prompt  │    │ prompts  │    │ Update   │
-│ calls    │    │ files    │    │ .lock    │    │ code     │
-└──────────┘    └──────────┘    └──────────┘    └──────────┘
-```
-
-## Documentation
-
-- [Getting Started](docs/getting_started.md)
-- [Core Concepts](docs/core_concepts.md)
-- [.prompt Format](docs/prompt_files.md)
-- [CLI Reference](docs/cli.md)
-- [Web Interface](docs/web_interface.md)
-
-## License
-
-MIT
+See [AGENTS.md](AGENTS.md) for the layout and the rules that keep blogus
+usable by agents, and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
-## Part of Skelf Research
+blogus is part of [AgentSkillsPro](https://www.agentskillspro.com), alongside:
 
-`blogus` is built by **[Skelf Research](https://skelfresearch.com)** — an independent UK AI research lab publishing production-grade open-source projects.
+- [pruf](https://pruf.agentskillspro.com): does my skill fire?
+- [kungfu](https://kungfu.agentskillspro.com): is my skill safe?
+- [serum](https://serum.agentskillspro.com): which model should run it?
+- [promptel](https://promptel.agentskillspro.com): can I write a prompt once and ship it anywhere?
 
-🌐 [Website](https://blogus.skelfresearch.com) · 📚 [Documentation](https://docs.skelfresearch.com/blogus) · 🔬 [All projects](https://skelfresearch.com/projects) · 🤗 [Hugging Face](https://huggingface.co/skelfresearch)
-
-**Related projects:** [promptel](https://promptel.skelfresearch.com) (declarative prompt DSL), [route-switch](https://route-switch.skelfresearch.com) (self-improving LLM gateway), [anouk](https://anouk.skelfresearch.com) (AI browser extensions)
-
-<sub>Released under MIT / Apache-2.0. © Skelf Research Limited.</sub>
+MIT licensed.

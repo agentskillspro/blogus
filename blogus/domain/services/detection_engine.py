@@ -1,503 +1,353 @@
-"""
-Detection Engine for finding prompts in codebases.
+"""Find every prompt a project ships and hash it.
 
-Scans projects for:
-- .prompt files
-- LLM API calls in Python (OpenAI, Anthropic, LiteLLM)
-- LLM API calls in JavaScript/TypeScript
-- @blogus: comment markers
+Four kinds of artifact:
 
-Provides functionality for:
-- Full project scanning
-- Version marker injection
-- CI/CD validation
+  prompt-file          a .prompt file (YAML front matter plus template)
+  skill                a directory with SKILL.md, hashed as a whole
+  agent-instructions   CLAUDE.md, AGENTS.md, Cursor/Copilot/... rules
+  code                 an LLM API call in Python or JS/TS, with its prompt
+
+Results are deterministic: sorted by id, POSIX paths relative to the root.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Dict, Set, Union
-import json
 
-from blogus.infrastructure.parsers.python_parser import (
-    PythonPromptParser,
-    DetectedPrompt,
-    scan_python_files,
+from blogus.domain.services import hashing
+from blogus.domain.services.prompt_parser import ParsedPromptFile, PromptParseError, PromptParser
+from blogus.infrastructure.fs.walk import list_files
+from blogus.infrastructure.parsers.instruction_files import (
+    find_instruction_files,
+    find_skills,
+    frontmatter,
 )
-from blogus.infrastructure.parsers.js_parser import (
-    JSPromptParser,
-    JSDetectedPrompt,
-    scan_js_files,
-)
-from blogus.domain.services.prompt_parser import PromptParser, ParsedPromptFile
-from blogus.domain.services.version_engine import VersionEngine, VersionedPrompt
+from blogus.infrastructure.parsers.js_parser import JSPromptParser
+from blogus.infrastructure.parsers.python_parser import PythonPromptParser
+
+# Version of how LLM calls become hash input (tests/vectors/code_hash.json).
+# Bump it, and say so in CHANGELOG.md, whenever a code hash can change; the
+# lock's generator records it ("blogus/0.4.0 code/1").
+CODE_EXTRACTION = 1
+
+PY_EXT = (".py",)
+JS_EXT = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+MAX_SOURCE_BYTES = 2_000_000
 
 
 @dataclass
-class UnifiedDetectedPrompt:
-    """Unified representation of a detected prompt across languages."""
-    file_path: Path
-    line_number: int
-    end_line: int
-    prompt_text: str
-    detection_type: str          # 'prompt_file', 'llm_call', 'marker', 'string_variable'
-    language: str                # 'python', 'javascript', 'typescript', 'prompt'
-    api_type: Optional[str]      # 'openai', 'anthropic', 'litellm', etc.
-    function_name: Optional[str]
-    variable_name: Optional[str]
-    linked_prompt: Optional[str] # Reference to .prompt file
-    version_info: Optional[str]  # Embedded version hash
-    content_hash: str            # Hash of the prompt content
+class Marker:
+    """A `@blogus:name sha256:...` comment in code."""
 
-    @property
-    def is_linked(self) -> bool:
-        """Check if prompt is linked to a .prompt file."""
-        return bool(self.linked_prompt)
+    path: str
+    line: int
+    name: str
+    hash: str | None
 
-    @property
-    def is_versioned(self) -> bool:
-        """Check if prompt has version info."""
-        return bool(self.version_info)
 
-    @property
-    def status(self) -> str:
-        """Get the status of this prompt."""
-        if self.detection_type == 'prompt_file':
-            return 'managed'
-        elif self.is_linked and self.is_versioned:
-            return 'linked'
-        elif self.is_linked:
-            return 'linked_outdated'
-        else:
-            return 'untracked'
+@dataclass
+class Artifact:
+    id: str
+    kind: str
+    path: str
+    sha256: str
+    name: str | None = None
+    tool: str | None = None  # agent-instructions: claude, cursor, ...
+    files: dict[str, str] | None = None  # skill: {relative path: sha256}
+    api: str | None = None  # code: openai, anthropic, ...
+    symbol: str | None = None  # code: enclosing function
+    language: str | None = None  # code: python, javascript, typescript
+    line: int | None = None
+    end_line: int | None = None
+    marker: Marker | None = None  # code: the marker above the call
+    text: str | None = None  # code: the extracted prompt (not stored in the lock)
+    meta: dict = field(default_factory=dict)
+
+    def lock_entry(self) -> dict:
+        """What prompts.lock stores: hashes and locations, never prompt text."""
+        entry: dict = {"kind": self.kind, "path": self.path, "sha256": self.sha256}
+        if self.name:
+            entry["name"] = self.name
+        if self.tool:
+            entry["tool"] = self.tool
+        if self.files is not None:
+            entry["files"] = dict(sorted(self.files.items()))
+        if self.api:
+            entry["api"] = self.api
+        if self.symbol:
+            entry["symbol"] = self.symbol
+        if self.line is not None:
+            entry["span"] = {"start_line": self.line, "end_line": self.end_line or self.line}
+        return entry
+
+    def to_dict(self) -> dict:
+        d = {"id": self.id, **self.lock_entry()}
+        if self.language:
+            d["language"] = self.language
+        if self.marker:
+            d["marker"] = {
+                "line": self.marker.line,
+                "name": self.marker.name,
+                "hash": self.marker.hash,
+            }
+        if self.meta:
+            d.update(self.meta)
+        return d
+
+
+@dataclass
+class ScanProblem:
+    path: str
+    message: str
+    line: int | None = None
+    code: str = "scan.unreadable"  # stable finding code
 
 
 @dataclass
 class ScanResult:
-    """Result of scanning a project for prompts."""
-    project_path: Path
-    scan_time: datetime
-    prompt_files: List[VersionedPrompt] = field(default_factory=list)
-    python_prompts: List[UnifiedDetectedPrompt] = field(default_factory=list)
-    js_prompts: List[UnifiedDetectedPrompt] = field(default_factory=list)
-    markers: List[UnifiedDetectedPrompt] = field(default_factory=list)
-    errors: List[str] = field(default_factory=list)
+    root: Path
+    artifacts: list[Artifact] = field(default_factory=list)
+    markers: list[Marker] = field(default_factory=list)  # markers with no call under them
+    problems: list[ScanProblem] = field(default_factory=list)
+    prompt_files: dict[str, ParsedPromptFile] = field(default_factory=dict)  # by path
 
-    @property
-    def all_prompts(self) -> List[UnifiedDetectedPrompt]:
-        """Get all detected prompts."""
-        return self.python_prompts + self.js_prompts + self.markers
+    def by_kind(self, kind: str) -> list[Artifact]:
+        return [a for a in self.artifacts if a.kind == kind]
 
-    @property
-    def untracked_prompts(self) -> List[UnifiedDetectedPrompt]:
-        """Get prompts without version tracking."""
-        return [p for p in self.all_prompts if not p.is_versioned]
-
-    @property
-    def linked_prompts(self) -> List[UnifiedDetectedPrompt]:
-        """Get prompts linked to .prompt files."""
-        return [p for p in self.all_prompts if p.is_linked]
-
-    @property
-    def stats(self) -> Dict[str, int]:
-        """Get scan statistics."""
-        return {
-            'prompt_files': len(self.prompt_files),
-            'python_detections': len(self.python_prompts),
-            'js_detections': len(self.js_prompts),
-            'total_detections': len(self.all_prompts),
-            'linked': len(self.linked_prompts),
-            'untracked': len(self.untracked_prompts),
-            'errors': len(self.errors)
-        }
-
-    def to_dict(self) -> Dict:
-        """Convert to dictionary for JSON serialization."""
-        return {
-            'project_path': str(self.project_path),
-            'scan_time': self.scan_time.isoformat(),
-            'stats': self.stats,
-            'prompt_files': [
-                {
-                    'name': vp.parsed.metadata.name,
-                    'path': str(vp.parsed.file_path),
-                    'version': vp.version.version,
-                    'hash': vp.version.content_hash,
-                    'is_dirty': vp.is_dirty
-                }
-                for vp in self.prompt_files
-            ],
-            'detections': [
-                {
-                    'file': str(p.file_path),
-                    'line': p.line_number,
-                    'type': p.detection_type,
-                    'language': p.language,
-                    'api': p.api_type,
-                    'linked_to': p.linked_prompt,
-                    'status': p.status,
-                    'hash': p.content_hash
-                }
-                for p in self.all_prompts
-            ],
-            'errors': self.errors
-        }
+    def counts(self) -> dict[str, int]:
+        out = {k: 0 for k in ("prompt-file", "skill", "agent-instructions", "code")}
+        for a in self.artifacts:
+            out[a.kind] += 1
+        return out
 
 
-class DetectionEngine:
-    """
-    Engine for detecting prompts across a codebase.
+def clean_name(value, fallback: str) -> str:
+    """A name fit for the lock: a single line of at most 200 characters."""
+    if isinstance(value, str):
+        value = "".join(ch for ch in value if ch.isprintable() or ch == " ")  # no NUL/control chars
+        value = " ".join(value.split())
+        if 0 < len(value) <= 200:
+            return value
+    return fallback
 
-    Scans Python and JavaScript/TypeScript files for LLM API calls,
-    finds .prompt files, and tracks version markers.
-    """
 
-    def __init__(self, project_path: Optional[Path] = None):
-        """
-        Initialize Detection Engine.
+def _read(root: Path, rel: str) -> bytes:
+    return (root / rel).read_bytes()
 
-        Args:
-            project_path: Root path of the project to scan.
-                         If None, uses current directory.
-        """
-        self.project_path = Path(project_path) if project_path else Path.cwd()
-        self.version_engine = VersionEngine(self.project_path)
-        self.prompt_parser = PromptParser()
-        self.python_parser = PythonPromptParser()
-        self.js_parser = JSPromptParser()
 
-        # Default exclude patterns
-        self.exclude_patterns = [
-            '**/node_modules/**',
-            '**/.venv/**',
-            '**/venv/**',
-            '**/__pycache__/**',
-            '**/dist/**',
-            '**/build/**',
-            '**/.git/**',
-            '**/coverage/**',
-            '**/.next/**',
-        ]
-
-    def scan(
-        self,
-        include_python: bool = True,
-        include_js: bool = True,
-        include_prompt_files: bool = True
-    ) -> ScanResult:
-        """
-        Scan the project for prompts.
-
-        Args:
-            include_python: Scan Python files
-            include_js: Scan JavaScript/TypeScript files
-            include_prompt_files: Include .prompt files
-
-        Returns:
-            ScanResult with all detected prompts
-        """
-        result = ScanResult(
-            project_path=self.project_path,
-            scan_time=datetime.now()
+def scan(
+    root: Path,
+    kinds: tuple[str, ...] = ("prompt-file", "skill", "agent-instructions", "code"),
+    exclude: list[str] | None = None,
+) -> ScanResult:
+    root = Path(root)
+    skipped: list[str] = []
+    files = list_files(root, exclude, skipped)
+    result = ScanResult(root=root)
+    for rel in skipped:
+        result.problems.append(
+            ScanProblem(
+                rel.encode("utf-8", "replace").decode("utf-8"),
+                "file name has a newline, backslash or invalid UTF-8, so blogus can't lock it; rename it",
+                code="scan.unsupported-name",
+            )
         )
 
-        # Scan .prompt files
-        if include_prompt_files:
-            try:
-                result.prompt_files = self.version_engine.list_prompts()
-            except Exception as e:
-                result.errors.append(f"Error scanning prompt files: {e}")
+    if "prompt-file" in kinds:
+        _scan_prompt_files(root, files, result)
+    if "skill" in kinds:
+        _scan_skills(root, files, result)
+    if "agent-instructions" in kinds:
+        _scan_instructions(root, files, result)
+    if "code" in kinds:
+        _scan_code(root, files, result)
 
-        # Scan Python files
-        if include_python:
-            try:
-                python_detected = scan_python_files(
-                    self.project_path,
-                    self.exclude_patterns
-                )
-                result.python_prompts = [
-                    self._convert_python_detection(d)
-                    for d in python_detected
-                ]
-            except Exception as e:
-                result.errors.append(f"Error scanning Python files: {e}")
+    result.artifacts.sort(key=lambda a: a.id)
+    result.markers.sort(key=lambda m: (m.path, m.line))
+    result.problems.sort(key=lambda p: (p.path, p.line or 0, p.message))
+    return result
 
-        # Scan JavaScript/TypeScript files
-        if include_js:
-            try:
-                js_detected = scan_js_files(
-                    self.project_path,
-                    self.exclude_patterns
-                )
-                result.js_prompts = [
-                    self._convert_js_detection(d)
-                    for d in js_detected
-                ]
-            except Exception as e:
-                result.errors.append(f"Error scanning JS/TS files: {e}")
 
-        return result
-
-    def _convert_python_detection(self, d: DetectedPrompt) -> UnifiedDetectedPrompt:
-        """Convert Python detection to unified format."""
-        return UnifiedDetectedPrompt(
-            file_path=d.file_path,
-            line_number=d.line_number,
-            end_line=d.end_line,
-            prompt_text=d.prompt_text,
-            detection_type=d.detection_type,
-            language='python',
-            api_type=d.api_type,
-            function_name=d.function_name,
-            variable_name=d.variable_name,
-            linked_prompt=d.linked_prompt,
-            version_info=d.version_info,
-            content_hash=d.content_hash
+def _scan_prompt_files(root: Path, files: list[str], result: ScanResult) -> None:
+    parser = PromptParser()
+    for rel in files:
+        if not rel.endswith(".prompt"):
+            continue
+        data = _read(root, rel)
+        name = Path(rel).stem
+        meta: dict = {}
+        try:
+            parsed = parser.parse_string(data.decode("utf-8"))
+            parsed.file_path = root / rel
+            result.prompt_files[rel] = parsed
+            if parsed.metadata.name and parsed.metadata.name != "untitled":
+                name = clean_name(parsed.metadata.name, name)
+            if parsed.metadata.description:
+                meta["description"] = parsed.metadata.description
+        except (PromptParseError, UnicodeDecodeError) as e:
+            result.problems.append(ScanProblem(rel, f"cannot parse: {e}", code="prompt.parse"))
+        result.artifacts.append(
+            Artifact(
+                id=rel,
+                kind="prompt-file",
+                path=rel,
+                name=name,
+                sha256=hashing.hash_bytes(data),
+                meta=meta,
+            )
         )
 
-    def _convert_js_detection(self, d: JSDetectedPrompt) -> UnifiedDetectedPrompt:
-        """Convert JS detection to unified format."""
-        # Determine language from file extension
-        ext = d.file_path.suffix.lower()
-        language = 'typescript' if ext in ('.ts', '.tsx', '.mts') else 'javascript'
 
-        return UnifiedDetectedPrompt(
-            file_path=d.file_path,
-            line_number=d.line_number,
-            end_line=d.end_line,
-            prompt_text=d.prompt_text,
-            detection_type=d.detection_type,
-            language=language,
-            api_type=d.api_type,
-            function_name=d.function_name,
-            variable_name=d.variable_name,
-            linked_prompt=d.linked_prompt,
-            version_info=d.version_info,
-            content_hash=d.content_hash
-        )
-
-    def add_markers(
-        self,
-        detections: List[UnifiedDetectedPrompt],
-        prompt_name: Optional[str] = None
-    ) -> List[Path]:
-        """
-        Add @blogus markers to detected prompts.
-
-        Args:
-            detections: List of detected prompts to mark
-            prompt_name: Optional prompt name to link to
-
-        Returns:
-            List of modified file paths
-        """
-        modified_files: Set[Path] = set()
-
-        for detection in detections:
-            if detection.is_versioned:
-                continue  # Already has marker
-
-            # Generate marker
-            if prompt_name:
-                marker = f"@blogus:{prompt_name} sha256:{detection.content_hash}"
-            else:
-                # Use auto-generated name from function/variable
-                name = (
-                    detection.variable_name or
-                    detection.function_name or
-                    f"prompt-{detection.content_hash[:8]}"
-                )
-                marker = f"@blogus:{name} sha256:{detection.content_hash}"
-
-            # Insert marker into file
-            try:
-                self._insert_marker(detection, marker)
-                modified_files.add(detection.file_path)
-            except Exception:
-                continue
-
-        return list(modified_files)
-
-    def _insert_marker(self, detection: UnifiedDetectedPrompt, marker: str) -> None:
-        """Insert a marker comment above a detection."""
-        lines = detection.file_path.read_text().splitlines()
-
-        # Determine comment style
-        if detection.language == 'python':
-            comment = f"# {marker}"
+def _scan_skills(root: Path, files: list[str], result: ScanResult) -> None:
+    for skill in find_skills(files):
+        prefix = skill.directory + "/" if skill.directory else ""
+        hashes = {f: hashing.hash_bytes(_read(root, prefix + f)) for f in skill.files}
+        name = Path(skill.directory).name or Path(root).name
+        meta: dict = {}
+        try:
+            fm = frontmatter(_read(root, skill.path).decode("utf-8"))
+        except UnicodeDecodeError:
+            fm = None
+        if fm is None:
+            meta["frontmatter"] = False
         else:
-            comment = f"// {marker}"
-
-        # Get indentation of the target line
-        target_line = lines[detection.line_number - 1]
-        indent = len(target_line) - len(target_line.lstrip())
-        indented_comment = " " * indent + comment
-
-        # Insert before the target line
-        lines.insert(detection.line_number - 1, indented_comment)
-
-        # Write back
-        detection.file_path.write_text('\n'.join(lines) + '\n')
-
-    def validate(self, strict: bool = False) -> tuple:
-        """
-        Validate that all prompts in the codebase are properly versioned.
-
-        Args:
-            strict: If True, fail on any untracked prompts
-
-        Returns:
-            Tuple of (is_valid, issues)
-        """
-        result = self.scan()
-        issues = []
-
-        # Check for untracked prompts
-        if result.untracked_prompts:
-            for prompt in result.untracked_prompts:
-                issues.append({
-                    'type': 'untracked',
-                    'file': str(prompt.file_path),
-                    'line': prompt.line_number,
-                    'message': f"Untracked prompt at line {prompt.line_number}"
-                })
-
-        # Check for outdated markers
-        for prompt in result.linked_prompts:
-            if prompt.linked_prompt:
-                # Find corresponding .prompt file
-                vp = self.version_engine.get_prompt_by_name(prompt.linked_prompt)
-                if vp:
-                    # Check if hash matches
-                    if prompt.version_info and prompt.version_info != vp.version.content_hash:
-                        issues.append({
-                            'type': 'outdated',
-                            'file': str(prompt.file_path),
-                            'line': prompt.line_number,
-                            'message': f"Marker hash mismatch for {prompt.linked_prompt}"
-                        })
-                else:
-                    issues.append({
-                        'type': 'missing_prompt',
-                        'file': str(prompt.file_path),
-                        'line': prompt.line_number,
-                        'message': f"Linked prompt not found: {prompt.linked_prompt}"
-                    })
-
-        # Validate .prompt files
-        for vp in result.prompt_files:
-            validation_issues = self.version_engine.validate_prompt(vp.parsed.file_path)
-            for issue in validation_issues:
-                issues.append({
-                    'type': 'validation',
-                    'file': str(vp.parsed.file_path),
-                    'line': 1,
-                    'message': issue
-                })
-
-        is_valid = len(issues) == 0 if strict else not any(
-            i['type'] in ('validation', 'missing_prompt') for i in issues
+            name = clean_name(fm.get("name"), name)
+            if isinstance(fm.get("description"), str):
+                meta["description"] = fm["description"].strip()
+        result.artifacts.append(
+            Artifact(
+                id=skill.path,
+                kind="skill",
+                path=skill.path,
+                name=name,
+                sha256=hashing.tree_hash(hashes),
+                files=hashes,
+                meta=meta,
+            )
         )
 
-        return is_valid, issues
 
-    def generate_report(self, result: ScanResult, format: str = 'text') -> str:
-        """
-        Generate a scan report.
+def _scan_instructions(root: Path, files: list[str], result: ScanResult) -> None:
+    for rel, tool in find_instruction_files(files):
+        result.artifacts.append(
+            Artifact(
+                id=rel,
+                kind="agent-instructions",
+                path=rel,
+                tool=tool,
+                sha256=hashing.hash_bytes(_read(root, rel)),
+            )
+        )
 
-        Args:
-            result: Scan result to report on
-            format: Output format ('text', 'json', 'markdown')
 
-        Returns:
-            Formatted report string
-        """
-        if format == 'json':
-            return json.dumps(result.to_dict(), indent=2)
+def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
+    py, js = PythonPromptParser(), JSPromptParser()
+    for rel in files:
+        if not rel.endswith(PY_EXT + JS_EXT):
+            continue
+        path = root / rel
+        try:
+            if path.stat().st_size > MAX_SOURCE_BYTES:
+                continue
+        except OSError:
+            continue
+        if rel.endswith(PY_EXT):
+            detections, language = py.parse_file(path), "python"
+        else:
+            detections = js.parse_file(path)
+            language = (
+                "typescript" if rel.endswith((".ts", ".tsx", ".mts", ".cts")) else "javascript"
+            )
 
-        if format == 'markdown':
-            return self._generate_markdown_report(result)
+        incomplete = any(
+            getattr(d, "incomplete", False) for d in detections if d.detection_type != "marker"
+        )
+        file_hash = hashing.hash_bytes(path.read_bytes()) if incomplete else None
+        if incomplete:
+            result.problems.append(
+                ScanProblem(
+                    rel,
+                    "blogus can't follow everything the LLM calls here send, so it hashes the whole file: "
+                    "any edit to it counts as a prompt change. A .prompt file gives exact coverage.",
+                    code="code.whole-file",
+                )
+            )
+        taken: set[str] = set()
+        for d in detections:
+            if d.detection_type == "marker":
+                result.markers.append(Marker(rel, d.line_number, d.linked_prompt, d.version_info))
+                continue
+            marker = (
+                Marker(rel, d.marker_line, d.linked_prompt, d.version_info)
+                if d.marker_line
+                else None
+            )
+            base = (marker.name if marker else None) or d.function_name or d.api_type or "call"
+            artifact_id, n = f"{rel}#{base}", 2
+            while artifact_id in taken:
+                artifact_id, n = f"{rel}#{base}-{n}", n + 1
+            if marker and artifact_id != f"{rel}#{marker.name}":
+                result.problems.append(
+                    ScanProblem(
+                        rel,
+                        f"marker name {marker.name!r} is used twice in this file; "
+                        f"this call is locked as {artifact_id.split('#', 1)[1]}",
+                        d.marker_line,
+                        code="marker.duplicate",
+                    )
+                )
+            taken.add(artifact_id)
+            result.artifacts.append(
+                Artifact(
+                    id=artifact_id,
+                    kind="code",
+                    path=rel,
+                    name=marker.name if marker else None,
+                    sha256=file_hash or hashing.hash_text(d.hash_input),
+                    api=d.api_type,
+                    symbol=d.function_name,
+                    language=language,
+                    line=d.line_number,
+                    end_line=d.end_line,
+                    marker=marker,
+                    text=d.prompt_text,
+                    meta={
+                        "stmt_line": d.stmt_line or d.line_number,
+                        "markable": getattr(d, "markable", True),
+                        **({"whole_file": True} if file_hash else {}),
+                    },
+                )
+            )
 
-        return self._generate_text_report(result)
 
-    def _generate_text_report(self, result: ScanResult) -> str:
-        """Generate a text report."""
-        lines = [
-            f"Blogus Scan Report",
-            f"=" * 50,
-            f"Project: {result.project_path}",
-            f"Scan Time: {result.scan_time.strftime('%Y-%m-%d %H:%M:%S')}",
-            "",
-            f"Summary:",
-            f"  .prompt files: {result.stats['prompt_files']}",
-            f"  Python detections: {result.stats['python_detections']}",
-            f"  JS/TS detections: {result.stats['js_detections']}",
-            f"  Total detections: {result.stats['total_detections']}",
-            f"  Linked: {result.stats['linked']}",
-            f"  Untracked: {result.stats['untracked']}",
-            "",
-        ]
+class MarkerInsertError(Exception):
+    pass
 
-        if result.prompt_files:
-            lines.append("Prompt Files:")
-            for vp in result.prompt_files:
-                status = "(modified)" if vp.is_dirty else ""
-                lines.append(f"  - {vp.parsed.metadata.name} v{vp.version.version} {status}")
-            lines.append("")
 
-        if result.untracked_prompts:
-            lines.append("Untracked Prompts (need markers):")
-            for p in result.untracked_prompts:
-                rel_path = p.file_path.relative_to(result.project_path)
-                lines.append(f"  - {rel_path}:{p.line_number} [{p.api_type or p.detection_type}]")
-            lines.append("")
+def insert_marker(root: Path, artifact: Artifact, name: str) -> str:
+    """Add `@blogus:<name> sha256:<hash>` above the statement holding a code artifact.
 
-        if result.errors:
-            lines.append("Errors:")
-            for error in result.errors:
-                lines.append(f"  - {error}")
-            lines.append("")
+    Python files are re-parsed before writing; if the comment would break the
+    file, nothing is written and MarkerInsertError says why.
+    """
+    import ast
 
-        return '\n'.join(lines)
-
-    def _generate_markdown_report(self, result: ScanResult) -> str:
-        """Generate a Markdown report."""
-        lines = [
-            "# Blogus Scan Report",
-            "",
-            f"**Project:** `{result.project_path}`  ",
-            f"**Scan Time:** {result.scan_time.strftime('%Y-%m-%d %H:%M:%S')}",
-            "",
-            "## Summary",
-            "",
-            "| Metric | Count |",
-            "|--------|-------|",
-            f"| .prompt files | {result.stats['prompt_files']} |",
-            f"| Python detections | {result.stats['python_detections']} |",
-            f"| JS/TS detections | {result.stats['js_detections']} |",
-            f"| Linked | {result.stats['linked']} |",
-            f"| Untracked | {result.stats['untracked']} |",
-            "",
-        ]
-
-        if result.prompt_files:
-            lines.append("## Managed Prompts")
-            lines.append("")
-            lines.append("| Name | Version | Status |")
-            lines.append("|------|---------|--------|")
-            for vp in result.prompt_files:
-                status = "Modified" if vp.is_dirty else "Clean"
-                lines.append(f"| {vp.parsed.metadata.name} | v{vp.version.version} | {status} |")
-            lines.append("")
-
-        if result.untracked_prompts:
-            lines.append("## Untracked Prompts")
-            lines.append("")
-            lines.append("These prompts need `@blogus:` markers:")
-            lines.append("")
-            for p in result.untracked_prompts:
-                rel_path = p.file_path.relative_to(result.project_path)
-                lines.append(f"- `{rel_path}:{p.line_number}` ({p.api_type or p.detection_type})")
-            lines.append("")
-
-        return '\n'.join(lines)
+    marker = f"@blogus:{name} sha256:{artifact.sha256[:16]}"
+    path = root / artifact.path
+    raw = path.read_bytes().decode("utf-8")
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    lines = raw.splitlines()
+    at = int(artifact.meta.get("stmt_line") or artifact.line) - 1
+    target = lines[at]
+    indent = target[: len(target) - len(target.lstrip())]
+    comment = "#" if artifact.language == "python" else "//"
+    lines.insert(at, f"{indent}{comment} {marker}")
+    text = newline.join(lines) + (newline if raw.endswith(("\n", "\r")) else "")
+    if artifact.language == "python":
+        try:
+            ast.parse(text)
+        except SyntaxError as e:
+            raise MarkerInsertError(
+                f"a comment at line {at + 1} would break the file ({e.msg})"
+            ) from None
+    path.write_bytes(text.encode("utf-8"))
+    return marker

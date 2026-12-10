@@ -1,91 +1,72 @@
-"""
-Shared exception classes.
+"""Errors that stop a blogus command.
+
+Every error has a stable `code`, a human `message` and `next`: the commands
+that would get the user (or an agent) unstuck. The CLI turns them into exit
+code 2 and, with --json, into the envelope's `error` object.
 """
 
 
 class BlogusError(Exception):
-    """Base exception for all Blogus-related errors."""
-    pass
+    code = "error"
 
-
-class DomainError(BlogusError):
-    """Base exception for domain-related errors."""
-    pass
-
-
-class ApplicationError(BlogusError):
-    """Base exception for application-related errors."""
-    pass
-
-
-class InfrastructureError(BlogusError):
-    """Base exception for infrastructure-related errors."""
-    pass
-
-
-# Domain exceptions
-class ValidationError(DomainError):
-    """Raised when domain validation fails."""
-    pass
-
-
-class InvalidPromptError(DomainError):
-    """Raised when a prompt is invalid."""
-    pass
-
-
-class InvalidTemplateError(DomainError):
-    """Raised when a template is invalid."""
-    pass
-
-
-# Infrastructure exceptions
-class LLMAPIError(InfrastructureError):
-    """Base exception for LLM API errors."""
-    def __init__(self, message: str, model: str = None, status_code: int = None):
-        self.model = model
-        self.status_code = status_code
+    def __init__(self, message: str, next: list[str] | None = None, code: str | None = None):
         super().__init__(message)
+        self.message = message
+        self.next = list(next or [])
+        if code:
+            self.code = code
+
+    def to_dict(self) -> dict:
+        return {"code": self.code, "message": self.message, "next": self.next}
 
 
-class RateLimitError(LLMAPIError):
-    """Raised when API rate limits are exceeded."""
-    def __init__(self, message: str, model: str = None, retry_after: int = None):
-        self.retry_after = retry_after
-        super().__init__(message, model)
+class NotInitialized(BlogusError):
+    code = "not_initialized"
 
 
-class AuthenticationError(LLMAPIError):
-    """Raised when API authentication fails."""
-    pass
+class LockMissing(BlogusError):
+    code = "lock_missing"
 
 
-class ModelNotAvailableError(LLMAPIError):
-    """Raised when a requested model is not available."""
-    pass
+class LockInvalid(BlogusError):
+    code = "lock_invalid"
 
 
-class ConfigurationError(InfrastructureError):
-    """Raised when there's a configuration-related error."""
-    pass
+class NotFound(BlogusError):
+    code = "not_found"
 
 
-class StorageError(InfrastructureError):
-    """Raised when storage operations fail."""
-    pass
+class AlreadyExists(BlogusError):
+    code = "already_exists"
 
 
-# Application exceptions
-class ServiceError(ApplicationError):
-    """Raised when application service operations fail."""
-    pass
+class InvalidInput(BlogusError):
+    code = "invalid_input"
 
 
-class ResourceNotFoundError(ApplicationError):
-    """Raised when a requested resource is not found."""
-    pass
+class NeedsConfirmation(BlogusError):
+    code = "needs_confirmation"
 
 
-class BusinessRuleViolationError(ApplicationError):
-    """Raised when business rules are violated."""
-    pass
+class LLMExtraMissing(BlogusError):
+    code = "llm_extra_missing"
+
+
+class ProviderKeyMissing(BlogusError):
+    code = "provider_key_missing"
+
+
+class ProviderError(BlogusError):
+    code = "provider_error"
+
+
+class GitUnavailable(BlogusError):
+    code = "git_unavailable"
+
+
+class ApiError(BlogusError):
+    code = "api_error"
+
+
+class NotSignedIn(ApiError):
+    code = "not_signed_in"

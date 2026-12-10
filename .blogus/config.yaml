@@ -1,33 +1,17 @@
-# Blogus Configuration
-# See https://blogus.dev/docs/configuration for more options
+# blogus settings. Reference: https://blogus.agentskillspro.com/docs/cli-reference/#configuration
 
-# Default model settings
+# Models for the commands that call a provider (exec, compare, analyze, test).
+# Any LiteLLM model id. BLOGUS_MODEL / BLOGUS_JUDGE_MODEL override these.
 model:
-  default: gpt-4o
-  judge: gpt-4o
+  default: anthropic/claude-sonnet-5-5
+  judge: anthropic/claude-sonnet-5-5
 
-# Prompt settings
-prompts:
-  directory: prompts
-  # Patterns to ignore when scanning
-  ignore:
-    - "**/node_modules/**"
-    - "**/.venv/**"
-    - "**/dist/**"
+scan:
+  # Paths (globs, or folders ending in /) blogus should not look at.
+  # .gitignore is already respected.
+  exclude:
+    - tests/fixtures/  # sample projects used by the test suite
 
-# Detection settings (for scanning codebases)
-detection:
-  # Patterns for detecting prompts in code
-  patterns:
-    python:
-      - "openai.chat.completions.create"
-      - "anthropic.messages.create"
-      - "litellm.completion"
-    javascript:
-      - "openai.chat.completions.create"
-      - "new Anthropic().messages.create"
-
-# CI/CD settings
-ci:
-  # Fail if unversioned prompts are found
-  strict: false
+lock:
+  # What `blogus lock` records and `blogus verify` checks.
+  kinds: [prompt-file, skill, agent-instructions, code]

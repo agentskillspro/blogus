@@ -1,0 +1,5 @@
+---
+description: House style
+globs: ["**/*.py"]
+---
+Use type hints. Keep functions under 40 lines.

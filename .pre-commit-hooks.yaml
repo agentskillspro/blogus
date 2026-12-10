@@ -1,0 +1,7 @@
+- id: blogus-verify
+  name: blogus verify
+  description: Block commits that change a prompt, skill or agent instruction file without updating .blogus/prompts.lock.
+  entry: blogus verify
+  language: python
+  pass_filenames: false
+  always_run: true
