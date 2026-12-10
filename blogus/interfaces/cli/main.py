@@ -7,10 +7,10 @@ import click
 
 from blogus import __version__
 from blogus.application import operations as ops
-from blogus.application.result import error_envelope
+from blogus.application.result import Result, error_envelope
 from blogus.config import KINDS
 from blogus.interfaces.cli.help import BlogusGroup
-from blogus.interfaces.cli.output import Out, interactive, json_option, path_option, run
+from blogus.interfaces.cli.output import Out, interactive, json_option, path_option, read_stdin, run
 from blogus.shared.exceptions import InvalidInput, NeedsConfirmation
 from blogus.shared.logging import setup_logging
 
@@ -216,7 +216,7 @@ def read_vars(pairs, vars_json) -> dict:
     values = ops.parse_vars(pairs)
     if vars_json:
         if vars_json == "-":
-            raw = sys.stdin.read()
+            raw = read_stdin("--vars-json")
         else:
             with open(vars_json, encoding="utf-8") as fh:
                 raw = fh.read()
@@ -315,7 +315,7 @@ def new_cmd(
 ):
     """Create prompts/NAME.prompt."""
     if content == "-":
-        content = sys.stdin.read()
+        content = read_stdin("--content")
     return ops.new_prompt(ops.project(path), name, content, description, model, directory, force)
 
 
@@ -349,13 +349,17 @@ def lock_cmd(dry_run=False, check_only=False, path=None, out=None):
     return ops.lock(ops.project(path), mode)
 
 
-def _render_fix(r, out: Out) -> None:
+def _render_fix(r, out: Out, err: bool = False) -> None:
+    def say(text: str) -> None:
+        click.echo(text, err=True) if err else out.echo(text)
+
     for item in r.data["planned"]:
-        out.echo(f"{item['action']:<6} {item['path']}:{item['line']}  {item['marker']}")
+        skipped = f"  (skipped: {item['skipped']})" if item.get("skipped") else ""
+        say(f"{item['action']:<6} {item['path']}:{item['line']}  {item['marker']}{skipped}")
     if not r.data["planned"]:
-        out.echo("Every LLM call already has an up-to-date marker.")
+        say("Every LLM call already has an up-to-date marker.")
     elif r.data["applied"]:
-        out.echo(f"wrote {r.data['applied']} marker(s)")
+        say(f"wrote {r.data['applied']} marker(s)")
 
 
 @cli.command("fix")
@@ -383,7 +387,7 @@ def fix_cmd(dry_run=False, yes=False, path=None, out=None):
                 f"fix would edit {files} file(s); pass --yes to allow it (see the plan with --dry-run)",
                 next=["blogus fix --dry-run", "blogus fix --yes"],
             )
-        _render_fix(plan, out)
+        _render_fix(plan, out, err=True)
         if not click.confirm("Write these markers?", default=False, err=True):
             return plan
     return ops.fix(cfg, apply=True)
@@ -475,6 +479,15 @@ _register_optional_commands()
 def main() -> None:
     """Entry point: like cli(), but usage errors honour --json too."""
     args = sys.argv[1:]
+    wants_json = (
+        "--json" in args
+        or "--format=json" in args
+        or any(a == "--format" and b == "json" for a, b in zip(args, args[1:], strict=False))
+    )
+    if wants_json and "--version" in args:
+        doc = Result("version", {"version": __version__}).envelope()
+        click.echo(json.dumps(doc, indent=2, sort_keys=True))
+        sys.exit(0)
     try:
         rv = cli.main(args=args, prog_name="blogus", standalone_mode=False)
     except click.exceptions.Exit as e:
@@ -483,7 +496,7 @@ def main() -> None:
         click.echo("blogus: interrupted", err=True)
         sys.exit(130)
     except click.ClickException as e:
-        if "--json" in args:
+        if wants_json:
             command = next((a for a in args if a in cli.commands), None)
             hint = f"blogus {command} --help" if command else "blogus --help"
             doc = error_envelope(

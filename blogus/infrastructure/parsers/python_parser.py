@@ -1,25 +1,35 @@
 """Find LLM API calls in Python source.
 
 Detects OpenAI (chat completions and responses), Anthropic (messages) and
-LiteLLM calls with Python's ast module, and extracts the prompt they send.
-Names that refer to string or list constants in the same file are resolved,
-so editing a SYSTEM_PROMPT constant changes the hash of every call using it.
+LiteLLM calls with Python's ast module and extracts what they send as a
+structured value: every prompt-bearing argument (messages, system, input,
+instructions, prompt, ...) with lists, dicts and content blocks kept intact.
+
+Names are resolved the way Python would at the call: the last assignment
+before the call in the same function, else the enclosing scope, else the
+module. Anything blogus cannot resolve to a literal is kept as a placeholder
+({"ref": name} or {"expr": source}), so editing that code still changes the
+hash; a value built at runtime in another module is not followed.
+
+A `@blogus:<name> sha256:<hex>` comment belongs to the statement directly
+below it (the comment block immediately above the statement's first line).
 """
 
 import ast
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 # Marker comments: "@blogus:<name> sha256:<hex>" (the 0.3 "@blogus:<name>@v3" form still parses)
 MARKER_PATTERN = re.compile(
-    r"@blogus:(?P<name>[\w.-]+)(?:@v(?P<version>\d+))?(?:\s+sha256:(?P<hash>[a-f0-9]+))?",
-    re.IGNORECASE,
+    r"@blogus:(?P<name>[\w.-]+)(?:@v(?P<version>\d+))?(?:\s+sha256:(?P<hash>[a-fA-F0-9]+))?",
 )
 
-PLACEHOLDER = re.compile(r"^\{[^{}]*\}$")
-PROMPT_KEYWORDS = ("prompt", "content", "input", "instructions", "system")
+# Keyword arguments that carry prompt content.
+PROMPT_KEYWORDS = ("messages", "system", "input", "instructions", "prompt", "content", "contents")
 LITELLM_FUNCS = {"completion", "acompletion", "text_completion", "atext_completion", "responses"}
+MAX_DEPTH = 12
 
 
 @dataclass
@@ -37,7 +47,15 @@ class DetectedPrompt:
     linked_prompt: str | None  # name from a @blogus marker
     version_info: str | None  # hash from a @blogus marker
     marker_line: int | None = None
+    stmt_line: int | None = None  # first line of the statement holding the call
+    payload: dict | None = None  # structured prompt (what is hashed)
     messages: list[dict[str, str]] = field(default_factory=list)
+
+    @property
+    def hash_input(self) -> str:
+        if self.payload is None:
+            return self.prompt_text
+        return json.dumps(self.payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def match_api(chain: list[str]) -> str | None:
@@ -47,27 +65,30 @@ def match_api(chain: list[str]) -> str | None:
         return None
     if low[0] == "litellm" and low[-1] in LITELLM_FUNCS:
         return "litellm"
-    if low[-3:] == ["chat", "completions", "create"] or low[-3:] == [
-        "chat",
-        "completions",
-        "parse",
-    ]:
+    if low[-3:] in (["chat", "completions", "create"], ["chat", "completions", "parse"]):
         return "instructor" if low[0] == "instructor" else "openai"
-    if low[-2:] == ["chatcompletion", "create"] or low[-2:] == ["responses", "create"]:
+    if low[-2:] in (["chatcompletion", "create"], ["responses", "create"]):
         return "openai"
     if low[-2:] in (["messages", "create"], ["messages", "stream"]):
         return "anthropic"
     return None
 
 
+class _Scope:
+    def __init__(self, node: ast.AST, parent: "_Scope | None"):
+        self.node = node
+        self.parent = parent
+        self.assigns: dict[str, list[tuple[int, ast.AST | None]]] = {}
+        self.is_class = isinstance(node, ast.ClassDef)
+
+    @property
+    def start(self) -> int:
+        return getattr(self.node, "lineno", 0)
+
+
 class PythonPromptParser:
     def __init__(self):
         self.detected_prompts: list[DetectedPrompt] = []
-        self._imports: dict[str, str] = {}
-        self._strings: dict[str, str] = {}
-        self._lists: dict[str, ast.AST] = {}
-        self._current_file: Path | None = None
-        self._source_lines: list[str] = []
 
     def parse_file(self, file_path: Path) -> list[DetectedPrompt]:
         try:
@@ -78,52 +99,95 @@ class PythonPromptParser:
 
     def parse_string(self, source: str, filename: str | Path = "<string>") -> list[DetectedPrompt]:
         self.detected_prompts = []
-        self._current_file = Path(filename)
-        self._imports = {}
-        self._strings = {}
-        self._lists = {}
-        self._source_lines = source.splitlines()
+        self._file = Path(filename)
+        self._lines = source.splitlines()
+        self._imports: dict[str, str] = {}
+        self._used_markers: set[int] = set()
         try:
             tree = ast.parse(source, filename=str(filename))
         except (SyntaxError, ValueError):
             return self._regex_fallback(source)
-        self._collect(tree)
-        self._visit(tree, None)
+        self._collect_imports(tree)
+        module = _Scope(tree, None)
+        self._scope_of: dict[int, _Scope] = {}
+        self._build_scopes(tree, module)
+        self._visit(tree, module, None, None)
         self._scan_markers()
+        self.detected_prompts.sort(key=lambda d: (d.line_number, d.detection_type))
         return self.detected_prompts
 
-    def _collect(self, tree: ast.AST) -> None:
+    # ------------------------------------------------------------- collection
+
+    def _collect_imports(self, tree: ast.AST) -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    self._imports[alias.asname or alias.name.split(".")[0]] = (
-                        alias.name if alias.asname else alias.name.split(".")[0]
-                    )
+                    root = alias.name.split(".")[0]
+                    self._imports[alias.asname or root] = alias.name if alias.asname else root
             elif isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     self._imports[alias.asname or alias.name] = f"{node.module or ''}.{alias.name}"
-        # String and list constants, in source order so later names can use earlier ones.
-        assigns = [n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign))]
-        assigns.sort(key=lambda n: (n.lineno, n.col_offset))
-        for node in assigns:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if node.value is None or len(targets) != 1 or not isinstance(targets[0], ast.Name):
-                continue
-            name = targets[0].id
-            if isinstance(node.value, ast.List):
-                self._lists[name] = node.value
-                continue
-            text = self._string(node.value, resolve=True)
-            if text and not PLACEHOLDER.match(text):
-                self._strings[name] = text
 
-    def _visit(self, node: ast.AST, function: str | None) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            function = node.name
-        if isinstance(node, ast.Call):
-            self._check_call(node, function)
+    def _build_scopes(self, node: ast.AST, scope: _Scope) -> None:
         for child in ast.iter_child_nodes(node):
-            self._visit(child, function)
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope.assigns.setdefault(child.name, []).append((child.lineno, child))
+                inner = _Scope(child, scope)
+                self._scope_of[id(child)] = inner
+                self._build_scopes(child, inner)
+                continue
+            if isinstance(child, ast.Lambda):
+                inner = _Scope(child, scope)
+                self._scope_of[id(child)] = inner
+                self._build_scopes(child, inner)
+                continue
+            targets: list[ast.AST] = []
+            value: ast.AST | None = None
+            if isinstance(child, ast.Assign):
+                targets, value = child.targets, child.value
+            elif isinstance(child, ast.AnnAssign) and child.value is not None:
+                targets, value = [child.target], child.value
+            elif isinstance(child, ast.AugAssign):
+                targets = [child.target]
+                value = ast.copy_location(
+                    ast.BinOp(left=child.target, op=child.op, right=child.value), child
+                )
+            elif isinstance(child, ast.NamedExpr):
+                targets, value = [child.target], child.value
+            elif isinstance(child, (ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
+                for t in (
+                    [child.target]
+                    if isinstance(child, (ast.For, ast.AsyncFor))
+                    else [i.optional_vars for i in child.items if i.optional_vars is not None]
+                ):
+                    for n in ast.walk(t):
+                        if isinstance(n, ast.Name):
+                            scope.assigns.setdefault(n.id, []).append((child.lineno, None))
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    scope.assigns.setdefault(target.id, []).append((child.lineno, value))
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    for elt in ast.walk(target):  # unpacking: value unknown
+                        if isinstance(elt, ast.Name):
+                            scope.assigns.setdefault(elt.id, []).append((child.lineno, None))
+            self._build_scopes(child, scope)
+
+    # ----------------------------------------------------------------- visit
+
+    def _visit(
+        self, node: ast.AST, scope: _Scope, function: str | None, stmt: ast.stmt | None
+    ) -> None:
+        for child in ast.iter_child_nodes(node):
+            child_scope, child_function, child_stmt = scope, function, stmt
+            if id(child) in self._scope_of:
+                child_scope = self._scope_of[id(child)]
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    child_function = child.name
+            if isinstance(child, ast.stmt):
+                child_stmt = child
+            if isinstance(child, ast.Call):
+                self._check_call(child, child_scope, child_function, child_stmt)
+            self._visit(child, child_scope, child_function, child_stmt)
 
     def _chain(self, node: ast.AST) -> list[str]:
         chain: list[str] = []
@@ -143,20 +207,30 @@ class PythonPromptParser:
                 break
         return chain
 
-    def _check_call(self, node: ast.Call, function: str | None) -> None:
+    def _check_call(
+        self, node: ast.Call, scope: _Scope, function: str | None, stmt: ast.stmt | None
+    ) -> None:
         api = match_api(self._chain(node.func))
         if not api:
             return
-        messages, text = self._extract(node)
-        if not text and not messages:
+        payload: dict = {}
+        for kw in node.keywords:
+            if kw.arg is None:
+                payload.setdefault("**", []).append(self._repr(kw.value, scope, node.lineno, 0))
+            elif kw.arg in PROMPT_KEYWORDS:
+                payload[kw.arg] = self._repr(kw.value, scope, node.lineno, 0)
+        if not payload and node.args:
+            payload["args"] = [self._repr(a, scope, node.lineno, 0) for a in node.args]
+        if not payload:
             return
-        marker = self._preceding_marker(node.lineno)
+        stmt_line = stmt.lineno if stmt is not None else node.lineno
+        marker = self._marker_above(stmt_line)
         self.detected_prompts.append(
             DetectedPrompt(
-                file_path=self._current_file,
+                file_path=self._file,
                 line_number=node.lineno,
                 end_line=getattr(node, "end_lineno", node.lineno),
-                prompt_text=text,
+                prompt_text=_display(payload),
                 detection_type="llm_call",
                 api_type=api,
                 function_name=function,
@@ -164,127 +238,146 @@ class PythonPromptParser:
                 linked_prompt=marker["name"] if marker else None,
                 version_info=marker["hash"] if marker else None,
                 marker_line=marker["line"] if marker else None,
-                messages=messages,
+                stmt_line=stmt_line,
+                payload=payload,
             )
         )
 
-    def _extract(self, node: ast.Call) -> tuple[list[dict[str, str]], str]:
-        messages: list[dict[str, str]] = []
-        parts: list[str] = []
-        for kw in node.keywords:
-            if kw.arg == "messages":
-                value = kw.value
-                if isinstance(value, ast.Name) and value.id in self._lists:
-                    value = self._lists[value.id]
-                messages = self._messages(value)
-                if not messages:
-                    parts.append(f"[messages] {self._string(kw.value)}")
-            elif kw.arg in PROMPT_KEYWORDS:
-                text = self._string(kw.value)
-                if text:
-                    parts.append(f"[{kw.arg}] {text}")
-        if not messages and not parts and node.args:
-            first = node.args[0]
-            if isinstance(first, ast.List):
-                messages = self._messages(first)
-            else:
-                text = self._string(first)
-                if text:
-                    parts.append(text)
-        if messages:
-            parts.append("\n".join(f"[{m['role']}] {m['content']}" for m in messages))
-        return messages, "\n".join(parts)
+    # -------------------------------------------------------- representation
 
-    def _messages(self, node: ast.AST) -> list[dict[str, str]]:
-        if not isinstance(node, ast.List):
-            return []
-        out = []
-        for elem in node.elts:
-            if isinstance(elem, ast.Dict):
-                msg = {}
-                for key, value in zip(elem.keys, elem.values, strict=False):
-                    if isinstance(key, ast.Constant) and key.value in ("role", "content"):
-                        msg[key.value] = self._string(value)
-                if "role" in msg and "content" in msg:
-                    out.append(msg)
-        return out
+    def _lookup(self, name: str, scope: _Scope, line: int):
+        """(value, scope, line) bound to `name` at `line` in `scope`, Python-style, or None."""
+        current: _Scope | None = scope
+        at, innermost = line, True
+        while current is not None:
+            if current.is_class and not innermost:
+                current = current.parent  # class bodies are not visible from methods
+                continue
+            binds = current.assigns.get(name)
+            if binds:
+                if current.parent is None and not innermost:
+                    chosen = binds[-1]  # a module global, read when the function runs
+                else:
+                    before = [b for b in binds if b[0] < at]
+                    if not before:
+                        return None  # a local not assigned yet at this point
+                    chosen = before[-1]
+                return chosen[1], current, chosen[0]
+            at = current.start
+            current = current.parent
+            innermost = False
+        return None
 
-    def _string(self, node: ast.AST, resolve: bool = True) -> str:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
+    def _repr(self, node: ast.AST | None, scope: _Scope, line: int, depth: int):
+        if node is None:
+            return {"expr": "?"}
+        if depth > MAX_DEPTH:
+            return {"expr": ast.unparse(node)}
+
+        def r(n):
+            return self._repr(n, scope, line, depth + 1)
+
+        if isinstance(node, ast.Constant):
+            v = node.value
+            return v if isinstance(v, (str, int, float, bool)) or v is None else repr(v)
         if isinstance(node, ast.JoinedStr):
-            out = []
+            parts = []
             for value in node.values:
                 if isinstance(value, ast.Constant):
-                    out.append(str(value.value))
+                    parts.append(str(value.value))
                 elif isinstance(value, ast.FormattedValue):
-                    inner = value.value
-                    if resolve and isinstance(inner, ast.Name) and inner.id in self._strings:
-                        out.append(self._strings[inner.id])
-                    else:
-                        out.append("{" + ast.unparse(inner) + "}")
-            return "".join(out)
+                    inner = r(value.value)
+                    parts.append(
+                        inner if isinstance(inner, str) else "{" + ast.unparse(value.value) + "}"
+                    )
+            return "".join(parts)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return self._string(node.left, resolve) + self._string(node.right, resolve)
-        # "...".format(x=...) and similar: the template is what matters.
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in ("format", "strip", "dedent")
-        ):
-            return self._string(node.func.value, resolve)
-        if isinstance(node, ast.Call) and node.args and self._chain(node.func)[-1:] == ["dedent"]:
-            return self._string(node.args[0], resolve)
+            left, right = r(node.left), r(node.right)
+            if isinstance(left, str) and isinstance(right, str):
+                return left + right
+            return {"concat": [left, right]}
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [r(e) for e in node.elts]
+        if isinstance(node, ast.Dict):
+            out = {}
+            for key, value in zip(node.keys, node.values, strict=False):
+                if key is None:
+                    out["**" + ast.unparse(value)] = r(value)
+                elif isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    out[key.value] = r(value)
+                else:
+                    out["{" + ast.unparse(key) + "}"] = r(value)
+            return out
         if isinstance(node, ast.Name):
-            if resolve and node.id in self._strings:
-                return self._strings[node.id]
-            return "{" + node.id + "}"
-        return ""
+            found = self._lookup(node.id, scope, line)
+            if found is None or found[0] is None or isinstance(found[0], ast.stmt):
+                return {"ref": node.id}
+            value, where, at = found
+            return self._repr(value, where, at, depth + 1)
+        if isinstance(node, ast.Call):
+            out: dict = {"call": ast.unparse(node.func)}
+            if isinstance(node.func, ast.Attribute):
+                out["on"] = r(node.func.value)
+            if node.args:
+                out["args"] = [r(a) for a in node.args]
+            if node.keywords:
+                out["kwargs"] = {(kw.arg or "**"): r(kw.value) for kw in node.keywords}
+            return out
+        if isinstance(node, ast.Attribute):
+            return {"ref": ast.unparse(node)}
+        return {"expr": ast.unparse(node)}
 
-    def _preceding_marker(self, line_number: int) -> dict | None:
-        for i in range(line_number - 2, max(-1, line_number - 7), -1):
-            if 0 <= i < len(self._source_lines):
-                m = MARKER_PATTERN.search(self._source_lines[i])
-                if m and "#" in self._source_lines[i]:
-                    return {"name": m.group("name"), "hash": m.group("hash"), "line": i + 1}
+    # ---------------------------------------------------------------- markers
+
+    def _marker_above(self, stmt_line: int) -> dict | None:
+        """A marker in the comment block directly above line `stmt_line` (1-based)."""
+        i = stmt_line - 2
+        while 0 <= i < len(self._lines) and self._lines[i].strip().startswith("#"):
+            if i + 1 not in self._used_markers:
+                m = MARKER_PATTERN.search(self._lines[i])
+                if m:
+                    self._used_markers.add(i + 1)
+                    return {
+                        "name": m.group("name"),
+                        "hash": (m.group("hash") or "").lower() or None,
+                        "line": i + 1,
+                    }
+            i -= 1
         return None
 
     def _scan_markers(self) -> None:
-        used = {d.marker_line for d in self.detected_prompts if d.marker_line}
-        for i, line in enumerate(self._source_lines, 1):
-            if "#" not in line or i in used:
+        for i, line in enumerate(self._lines, 1):
+            if i in self._used_markers or not line.strip().startswith("#"):
                 continue
             m = MARKER_PATTERN.search(line)
-            if not m:
-                continue
-            self.detected_prompts.append(
-                DetectedPrompt(
-                    file_path=self._current_file,
-                    line_number=i,
-                    end_line=i,
-                    prompt_text="",
-                    detection_type="marker",
-                    api_type=None,
-                    function_name=None,
-                    variable_name=None,
-                    linked_prompt=m.group("name"),
-                    version_info=m.group("hash"),
-                    marker_line=i,
+            if m:
+                self.detected_prompts.append(
+                    DetectedPrompt(
+                        file_path=self._file,
+                        line_number=i,
+                        end_line=i,
+                        prompt_text="",
+                        detection_type="marker",
+                        api_type=None,
+                        function_name=None,
+                        variable_name=None,
+                        linked_prompt=m.group("name"),
+                        version_info=(m.group("hash") or "").lower() or None,
+                        marker_line=i,
+                    )
                 )
-            )
 
     def _regex_fallback(self, source: str) -> list[DetectedPrompt]:
-        """Files that don't parse still get their LLM calls reported (with no prompt)."""
+        """Files that don't parse still get their LLM calls reported (prompt unknown)."""
         pattern = re.compile(
             r"(chat\.completions\.create|messages\.create|responses\.create|litellm\.a?completion)\s*\("
         )
         found = []
         for i, line in enumerate(source.splitlines(), 1):
-            m = pattern.search(line)
-            if m:
+            if pattern.search(line) and not line.lstrip().startswith("#"):
                 found.append(
                     DetectedPrompt(
-                        file_path=self._current_file,
+                        file_path=self._file,
                         line_number=i,
                         end_line=i,
                         prompt_text=line.strip(),
@@ -294,6 +387,30 @@ class PythonPromptParser:
                         variable_name=None,
                         linked_prompt=None,
                         version_info=None,
+                        stmt_line=i,
                     )
                 )
         return found
+
+
+def _display(payload: dict) -> str:
+    """Readable prompt text for `blogus show`: chat messages as [role] lines."""
+    lines = []
+    for key in sorted(payload):
+        value = payload[key]
+        if (
+            key == "messages"
+            and isinstance(value, list)
+            and all(isinstance(m, dict) for m in value)
+        ):
+            for m in value:
+                content = m.get("content")
+                text = (
+                    content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+                )
+                lines.append(f"[{m.get('role', '?')}] {text}")
+        elif isinstance(value, str):
+            lines.append(f"[{key}] {value}")
+        else:
+            lines.append(f"[{key}] {json.dumps(value, ensure_ascii=False, sort_keys=True)}")
+    return "\n".join(lines)

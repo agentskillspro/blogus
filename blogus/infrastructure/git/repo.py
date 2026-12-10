@@ -4,7 +4,6 @@ Everything degrades gracefully outside a git repository: history is empty and
 repository facts are None.
 """
 
-import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -149,6 +148,26 @@ class GitRepo:
 
 
 def sanitize_remote(url: str) -> str:
-    """Strip user:password@ and tokens from a remote URL; keep scp-style git@host:path."""
-    url = re.sub(r"^(https?|ssh|git)://[^/@]*@", r"\1://", url)
-    return url.split("?", 1)[0].split("#", 1)[0]
+    """The remote URL without credentials, query or fragment.
+
+    `scheme://user:secret@host/path` loses its user info entirely (an ssh user
+    name alone is kept: it is not a secret); scp-style `git@host:path` is kept.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    url = url.strip()
+    if "://" not in url:
+        return url  # scp-like or a local path
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = host + (f":{port}" if port else "")
+    if scheme == "ssh" and parts.username and parts.password is None:
+        netloc = f"{parts.username}@{netloc}"
+    return urlunsplit((scheme, netloc, parts.path, "", ""))

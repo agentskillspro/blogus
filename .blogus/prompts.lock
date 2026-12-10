@@ -6,6 +6,17 @@
       "sha256": "253c58b61ffbcd9501f509d837858fb6527d2048853ed0baf2e49ff3d0a1a9d3",
       "tool": "generic"
     },
+    "blogus/infrastructure/llm/runner.py#chat": {
+      "api": "litellm",
+      "kind": "code",
+      "path": "blogus/infrastructure/llm/runner.py",
+      "sha256": "ee6e38962b4d6152ede753b491893e910e23963905e4704d875593b57e060d28",
+      "span": {
+        "end_line": 73,
+        "start_line": 73
+      },
+      "symbol": "chat"
+    },
     "prompts/code-review.prompt": {
       "kind": "prompt-file",
       "name": "code-review",

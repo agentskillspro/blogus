@@ -9,10 +9,10 @@ import asyncio
 from collections.abc import Callable
 
 from blogus.application.operations import prepare
-from blogus.application.result import Result
+from blogus.application.result import Finding, Result
 from blogus.config import Config
 from blogus.infrastructure.llm import runner
-from blogus.shared.exceptions import InvalidInput
+from blogus.shared.exceptions import InvalidInput, ProviderError
 
 
 def _model_for(cfg: Config, parsed, override: str | None) -> tuple[str, str]:
@@ -60,7 +60,9 @@ def compare(
     if len(models) < 2:
         raise InvalidInput(
             "compare needs at least two models",
-            next=[f"blogus compare {name} -m anthropic/claude-sonnet-5-5 -m openai/gpt-5"],
+            next=[
+                cfg.cmd("compare", name, "-m", "anthropic/claude-sonnet-5-5", "-m", "openai/gpt-5")
+            ],
         )
     a, parsed, messages = prepare(cfg, name, values)
     runner.litellm()
@@ -73,8 +75,17 @@ def compare(
             models, messages, parsed.metadata.model.temperature, parsed.metadata.model.max_tokens
         )
     )
+    failed = [r for r in results if r.get("error")]
+    if failed and len(failed) == len(results):
+        raise ProviderError(
+            "every model failed: " + "; ".join(r["error"] for r in failed),
+            next=[cfg.cmd("config")],
+        )
+    findings = [
+        Finding("compare.model-failed", "error", f"{r['model']}: {r['error']}") for r in failed
+    ]
     data = {"name": a.name, "sent_to_provider": {"models": models}, "results": results}
-    return Result("compare", data, [], [])
+    return Result("compare", data, findings, [])
 
 
 def analyze(
@@ -127,4 +138,4 @@ def generate_tests(
         runner.generate_tests(chosen, parsed.content, variables, goal or parsed.metadata.goal, n)
     )
     data = {"name": a.name, "sent_to_provider": {"model": chosen}, **report}
-    return Result("test", data, [], [f"blogus render {a.name} --var ..."])
+    return Result("test", data, [], [cfg.cmd("render", a.name) + " --var ..."])

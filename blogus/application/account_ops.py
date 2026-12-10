@@ -177,7 +177,9 @@ def push(cfg: Config, dry_run: bool = False) -> Result:
     lk = lockfile.load(cfg.lock_path)
     if lk.is_legacy:
         raise InvalidInput(
-            "prompts.lock is version 1; push needs version 2", next=["blogus lock"], code="lock_v1"
+            "prompts.lock is version 1; push needs version 2",
+            next=[cfg.cmd("lock")],
+            code="lock_v1",
         )
     if checked.exit_code:
         checked.command = "push"
@@ -204,7 +206,7 @@ def push(cfg: Config, dry_run: bool = False) -> Result:
         "uploads": "hashes and paths from prompts.lock; no prompt text",
     }
     if dry_run:
-        return Result("push", {"dry_run": True, **summary}, [], ["blogus push"])
+        return Result("push", {"dry_run": True, **summary}, [], [cfg.cmd("push")])
     with _client() as client:
         client.require(CAPABILITY)
         resp = client.push_lock(payload, payload["lock_sha256"])
@@ -223,16 +225,29 @@ def push(cfg: Config, dry_run: bool = False) -> Result:
 
 
 def verify_cloud(cfg: Config) -> Result:
+    """Check the files against prompts.lock, then the lock against the last push."""
+    local = verify(cfg)
+    if local.exit_code:
+        local.findings.insert(
+            0,
+            Finding(
+                "cloud.local-drift",
+                "error",
+                "the project does not match its own prompts.lock; fix that first",
+                next=cfg.cmd("diff"),
+            ),
+        )
+        return local
     lk = lockfile.load(cfg.lock_path)
     facts = _repo_facts(cfg)
     with _client() as client:
         client.require(CAPABILITY)
         remote = client.latest_lock(facts["remote"], facts["branch"])
     pushed = (remote.get("lock") or {}).get("entries") or {}
-    local = lk.entries if not lk.is_legacy else {}
+    mine = lk.entries if not lk.is_legacy else {}
     findings = []
-    for key in sorted(pushed.keys() | local.keys()):
-        a, b = pushed.get(key), local.get(key)
+    for key in sorted(pushed.keys() | mine.keys()):
+        a, b = pushed.get(key), mine.get(key)
         if a is None:
             findings.append(
                 Finding(
@@ -241,7 +256,7 @@ def verify_cloud(cfg: Config) -> Result:
                     f"{key} is locked here but not in the pushed lock",
                     path=b.get("path"),
                     kind=b.get("kind"),
-                    next="blogus push",
+                    next=cfg.cmd("push"),
                 )
             )
         elif b is None:
@@ -271,4 +286,4 @@ def verify_cloud(cfg: Config) -> Result:
         "pushed_at": remote.get("created_at"),
         "pushed_commit": (remote.get("repo") or {}).get("commit"),
     }
-    return Result("verify", data, findings, ["blogus push"] if findings else [])
+    return Result("verify", data, findings, [cfg.cmd("push")] if findings else [])

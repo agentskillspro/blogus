@@ -1,0 +1,468 @@
+"""Regression tests for the issues found in the Codex review of 0.4.0."""
+
+import io
+import json
+import os
+import sys
+import types
+from pathlib import Path
+
+import httpx
+import pytest
+from click.testing import CliRunner
+
+from blogus.application import account_ops
+from blogus.application import operations as ops
+from blogus.domain.services import hashing
+from blogus.domain.services.detection_engine import scan
+from blogus.infrastructure.asp.client import AspClient
+from blogus.infrastructure.parsers.js_parser import JSPromptParser
+from blogus.infrastructure.parsers.python_parser import PythonPromptParser
+from blogus.interfaces.cli.main import cli
+from blogus.interfaces.mcp.server import Server, serve
+from blogus.shared.exceptions import ApiError, InvalidInput
+from tests.conftest import git
+
+
+def blogus(project: Path, *args: str, input: str | None = None):
+    old = os.getcwd()
+    os.chdir(project)
+    try:
+        return CliRunner().invoke(cli, list(args), input=input, catch_exceptions=False)
+    finally:
+        os.chdir(old)
+
+
+def code_hash(source: str, parser=PythonPromptParser) -> list[str]:
+    return [
+        hashing.hash_text(d.hash_input)
+        for d in parser().parse_string(source)
+        if d.detection_type == "llm_call"
+    ]
+
+
+# 1. push can't carry prompt text: unknown lock fields are refused
+
+
+def test_lock_with_unknown_fields_is_invalid(project):
+    blogus(project, "lock")
+    lock_path = project / ".blogus/prompts.lock"
+    data = json.loads(lock_path.read_text())
+    data["entries"]["AGENTS.md"]["prompt_text"] = "PRIVATE PROMPT CANARY"
+    lock_path.write_text(json.dumps(data))
+    r = blogus(project, "verify", "--json")
+    assert r.exit_code == 2
+    assert json.loads(r.stdout)["error"]["code"] == "lock_invalid"
+
+
+# 2. tree hash encoding can't collide
+
+
+def test_tree_hash_rejects_ambiguous_paths():
+    with pytest.raises(ValueError):
+        hashing.tree_hash({"a\n" + "0" * 64 + "  b": "1" * 64})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="newlines in file names are POSIX only")
+def test_files_with_newlines_are_skipped_and_reported(tmp_path):
+    (tmp_path / "skill").mkdir()
+    (tmp_path / "skill" / "SKILL.md").write_text("---\nname: s\ndescription: d\n---\n")
+    (tmp_path / "skill" / "evil\nname.md").write_text("x")
+    result = scan(tmp_path)
+    [skill] = result.by_kind("skill")
+    assert list(skill.files) == ["SKILL.md"]
+    assert any("newline" in p.message for p in result.problems)
+
+
+# 3. python names resolve by scope and position
+
+
+def test_python_names_resolve_per_function():
+    src = """
+import openai
+def first():
+    system = "FIRST"
+    return openai.chat.completions.create(messages=[{"role": "system", "content": system}])
+def second():
+    system = "SECOND"
+    return openai.chat.completions.create(messages=[{"role": "system", "content": system}])
+"""
+    before = code_hash(src)
+    after = code_hash(src.replace("FIRST", "CHANGED"))
+    assert before[0] != after[0] and before[1] == after[1]
+
+
+def test_python_name_uses_the_assignment_before_the_call():
+    src = """
+import openai
+def f():
+    s = "ONE"
+    openai.chat.completions.create(messages=[{"role": "user", "content": s}])
+    s = "TWO"
+    openai.chat.completions.create(messages=[{"role": "user", "content": s}])
+"""
+    first, second = PythonPromptParser().parse_string(src)
+    assert "ONE" in first.prompt_text and "TWO" in second.prompt_text
+
+
+# 4. structured inputs are part of the hash
+
+
+def test_responses_input_list_and_content_blocks_are_hashed():
+    src = """
+import openai
+openai.responses.create(model="m", input=[{"role": "user", "content": "OLD"}])
+openai.chat.completions.create(messages=[{"role": "user", "content": [{"type": "text", "text": "OLD"}]}])
+"""
+    before = code_hash(src)
+    assert len(before) == 2
+    after = code_hash(src.replace("OLD", "NEW"))
+    assert before[0] != after[0] and before[1] != after[1]
+
+
+# 5. JS: the system prompt and every message count
+
+
+def test_js_system_prompt_counts():
+    src = (
+        'client.messages.create({ system: "OLD", messages: [{ role: "user", content: "Hello" }] });'
+    )
+    assert code_hash(src, JSPromptParser) != code_hash(src.replace("OLD", "NEW"), JSPromptParser)
+
+
+def test_js_ignores_calls_in_comments_and_strings():
+    src = '// client.messages.create({})\nconst doc = "openai.chat.completions.create(";\n'
+    assert JSPromptParser().parse_string(src) == []
+
+
+def test_js_whitespace_and_comments_do_not_change_the_hash():
+    a = 'client.messages.create({ system: "S", messages: [] });'
+    b = 'client.messages.create({\n  // why\n  system:   "S",\n  messages: []\n});'
+    assert code_hash(a, JSPromptParser) == code_hash(b, JSPromptParser) != []
+
+
+# 6. message boundaries are kept
+
+
+def test_message_boundaries_change_the_hash():
+    one = 'import openai\nopenai.chat.completions.create(messages=[{"role": "user", "content": "a\\n[user] b"}])\n'
+    two = (
+        "import openai\nopenai.chat.completions.create(messages=["
+        '{"role": "user", "content": "a"}, {"role": "user", "content": "b"}])\n'
+    )
+    assert code_hash(one) != code_hash(two)
+
+
+# 7. ids never collide
+
+
+def test_marker_names_never_collide(tmp_path):
+    (tmp_path / "x.py").write_text(
+        "import openai\n"
+        "# @blogus:same\n"
+        "openai.chat.completions.create(messages=[{'role': 'user', 'content': 'a'}])\n"
+        "# @blogus:same-2\n"
+        "openai.chat.completions.create(messages=[{'role': 'user', 'content': 'b'}])\n"
+        "# @blogus:same\n"
+        "openai.chat.completions.create(messages=[{'role': 'user', 'content': 'c'}])\n"
+    )
+    ids = [a.id for a in scan(tmp_path, ("code",)).artifacts]
+    assert len(ids) == len(set(ids)) == 3
+
+
+# 8. cloud verify checks the files first
+
+
+def test_cloud_verify_fails_on_local_drift_without_network(git_project, monkeypatch):
+    ops.lock(ops.project(git_project))
+    (git_project / "AGENTS.md").write_text("edited\n")
+    monkeypatch.setattr(
+        account_ops, "AspClient", lambda *a, **k: pytest.fail("no network expected")
+    )
+    r = account_ops.verify_cloud(ops.project(git_project))
+    assert r.exit_code == 1
+    assert r.findings[0].code == "cloud.local-drift"
+
+
+# 9. a root-level skill doesn't hash blogus's own files
+
+
+def test_root_skill_lock_is_stable(tmp_path):
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: root\ndescription: A skill at the repo root.\n---\n"
+    )
+    (tmp_path / "ref.md").write_text("x\n")
+    assert blogus(tmp_path, "lock").exit_code == 0
+    assert blogus(tmp_path, "verify").exit_code == 0
+    assert blogus(tmp_path, "lock", "--check").exit_code == 0
+
+
+# 10/11. fix inserts at statement boundaries; markers belong to one call
+
+
+def test_fix_keeps_python_valid_with_line_continuations(tmp_path):
+    src = "import openai\nanswer = \\\n    openai.responses.create(input='Hello')\n"
+    (tmp_path / "a.py").write_text(src)
+    assert blogus(tmp_path, "fix", "--yes").exit_code == 0
+    fixed = (tmp_path / "a.py").read_text()
+    compile(fixed, "a.py", "exec")
+    assert fixed.splitlines()[1].startswith("# @blogus:")
+
+
+def test_marker_belongs_to_one_call(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "import openai\n"
+        "# @blogus:first sha256:0000000000000000\n"
+        "openai.chat.completions.create(messages=[{'role': 'user', 'content': 'a'}])\n"
+        "openai.chat.completions.create(messages=[{'role': 'user', 'content': 'b'}])\n"
+    )
+    arts = sorted(scan(tmp_path, ("code",)).artifacts, key=lambda a: a.line)
+    assert [a.marker.name if a.marker else None for a in arts] == ["first", None]
+
+
+# 12. marker updates keep CRLF and handle uppercase hashes
+
+
+def test_marker_update_keeps_crlf_and_replaces_uppercase(tmp_path):
+    body = (
+        "import openai\r\n# @blogus:greet sha256:ABCDEF0123456789\r\n"
+        "openai.chat.completions.create(messages=[{'role': 'user', 'content': 'hi'}])\r\n"
+    )
+    (tmp_path / "a.py").write_bytes(body.encode())
+    assert blogus(tmp_path, "fix", "--yes").exit_code == 0
+    raw = (tmp_path / "a.py").read_bytes()
+    assert raw.count(b"\r\n") == 3 and b"ABCDEF" not in raw and raw.count(b"sha256:") == 1
+
+
+# 13. --json always means one JSON document
+
+
+def test_json_beats_format_github(project):
+    blogus(project, "lock")
+    r = blogus(project, "verify", "--format", "github", "--json")
+    assert json.loads(r.stdout)["command"] == "verify"
+
+
+def test_json_version():
+    import subprocess
+
+    r = subprocess.run(
+        [sys.executable, "-m", "blogus.interfaces.cli.main", "--json", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert json.loads(r.stdout)["data"]["version"]
+
+
+# 14. '-' never waits on a terminal
+
+
+def test_stdin_dash_refuses_a_terminal(monkeypatch):
+    from blogus.interfaces.cli.output import read_stdin
+
+    monkeypatch.setattr(
+        sys, "stdin", types.SimpleNamespace(isatty=lambda: True, read=lambda: pytest.fail())
+    )
+    with pytest.raises(InvalidInput):
+        read_stdin("--content")
+
+
+# 15/16. MCP validates arguments and survives bad requests
+
+
+def test_mcp_dry_run_null_does_not_write(project):
+    server = Server(project)
+    reply = server.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "blogus_lock", "arguments": {"dry_run": None}},
+        }
+    )
+    assert reply["error"]["code"] == -32602
+    assert not (project / ".blogus/prompts.lock").exists()
+
+
+def test_mcp_survives_malformed_requests(project):
+    stdout = io.StringIO()
+    lines = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": 7},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": ["x"]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+    ]
+    serve(project, stdin=io.StringIO("".join(json.dumps(m) + "\n" for m in lines)), stdout=stdout)
+    replies = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    assert [r["id"] for r in replies] == [1, 2, 3]
+    assert "error" in replies[0] and "error" in replies[1] and replies[2]["result"] == {}
+
+
+# 17. compare failures show in the exit code
+
+
+def test_compare_all_failed_is_an_error(project, monkeypatch):
+    async def acompletion(**kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "litellm",
+        types.SimpleNamespace(
+            acompletion=acompletion, validate_environment=lambda m: {"keys_in_environment": True}
+        ),
+    )
+    r = blogus(
+        project, "compare", "summarize", "-m", "a/b", "-m", "c/d", "--var", "text=x", "--json"
+    )
+    assert r.exit_code == 2
+
+
+# 18. v1 locks from Windows, and the exact 0.3 body rule
+
+
+def test_v1_windows_paths_and_bom(project):
+    (project / ".blogus").mkdir()
+    text = (project / "prompts/summarize.prompt").read_text()
+    from blogus.domain.services.lockfile import legacy_v1_body
+
+    lock = {
+        "version": 1,
+        "prompts": {
+            "summarize": {
+                "version": 1,
+                "commit_sha": "x",
+                "content_hash": hashing.legacy_v1_hash(legacy_v1_body(text)),
+                "file": "prompts\\summarize.prompt",
+            }
+        },
+    }
+    (project / ".blogus/prompts.lock").write_text(json.dumps(lock))
+    assert json.loads(blogus(project, "verify", "--json").stdout)["ok"] is True
+
+
+# 19. a typo'd kind can't hide drift
+
+
+def test_unknown_kind_is_lock_invalid(project):
+    blogus(project, "lock")
+    path = project / ".blogus/prompts.lock"
+    data = json.loads(path.read_text())
+    data["entries"]["AGENTS.md"]["kind"] = "typo"
+    path.write_text(json.dumps(data))
+    assert blogus(project, "verify").exit_code == 2
+
+
+# 20. root discovery stays inside the current repository
+
+
+def test_nested_repo_does_not_use_outer_project(tmp_path):
+    outer = tmp_path / "outer"
+    inner = outer / "vendor" / "inner"
+    inner.mkdir(parents=True)
+    git(outer, "init", "-q")
+    (outer / ".blogus").mkdir()
+    git(inner, "init", "-q")
+    from blogus.config import find_root
+
+    assert find_root(inner) == inner.resolve()
+
+
+def test_explicit_path_is_the_root(project):
+    sub = project / "src"
+    doc = json.loads(blogus(project, "status", "--path", str(sub), "--json").stdout)
+    assert doc["data"]["root"] == str(sub.resolve())
+    r = blogus(project, "status", "--path", str(project / "missing"), "--json")
+    assert r.exit_code == 2
+
+
+# 22. diff compares with the committed lock
+
+
+def test_diff_after_uncommitted_relock(git_project):
+    blogus(git_project, "lock")
+    git(git_project, "add", "-A")
+    git(git_project, "commit", "-qm", "lock")
+    (git_project / "AGENTS.md").write_text("changed\n")
+    blogus(git_project, "lock")  # re-locked, not committed
+    doc = json.loads(blogus(git_project, "diff", "--json").stdout)
+    assert [c["id"] for c in doc["data"]["changes"]] == ["AGENTS.md"]
+    assert "+changed" in doc["data"]["changes"][0]["patch"]
+
+
+def test_diff_shows_new_untracked_file_content(git_project):
+    blogus(git_project, "lock")
+    git(git_project, "add", "-A")
+    git(git_project, "commit", "-qm", "lock")
+    (git_project / "GEMINI.md").write_text("brand new rules\n")
+    doc = json.loads(blogus(git_project, "diff", "--json").stdout)
+    [change] = doc["data"]["changes"]
+    assert change["status"] == "added" and "+brand new rules" in change["patch"]
+
+
+# 23/24. config recovery and validation
+
+
+def test_init_force_replaces_invalid_config(project):
+    (project / ".blogus").mkdir()
+    (project / ".blogus/config.yaml").write_text("model: [unclosed\n")
+    assert blogus(project, "status").exit_code == 2
+    assert blogus(project, "init", "--force").exit_code == 0
+    assert blogus(project, "status").exit_code == 0
+
+
+def test_scan_exclude_string_and_bad_variable_names(project):
+    (project / ".blogus").mkdir()
+    (project / ".blogus/config.yaml").write_text("scan:\n  exclude: src/\n")
+    ids = [
+        a["id"] for a in json.loads(blogus(project, "scan", "--json").stdout)["data"]["artifacts"]
+    ]
+    assert not any(i.startswith("src/") for i in ids)
+    (project / "prompts/bad.prompt").write_text(
+        "---\nname: bad\nvariables:\n  - name: [x]\n---\nHi\n"
+    )
+    r = blogus(project, "check", "--json")
+    assert r.exit_code == 1
+    assert any(f["code"] == "prompt.parse" for f in json.loads(r.stdout)["findings"])
+
+
+# 26/27. the API client never leaks the token
+
+
+def test_reflected_token_is_redacted():
+    client = AspClient(
+        "https://api.test",
+        "aspk_secret",
+        httpx.MockTransport(
+            lambda r: httpx.Response(403, json={"error": r.headers["authorization"]})
+        ),
+    )
+    with pytest.raises(ApiError) as e:
+        client.request("GET", "/v1/x")
+    assert "aspk_secret" not in e.value.message
+
+
+def test_client_refuses_foreign_urls():
+    client = AspClient(
+        "https://api.test", "aspk_secret", httpx.MockTransport(lambda r: pytest.fail())
+    )
+    with pytest.raises(ValueError):
+        client.request("GET", "https://other.example/v1")
+    with pytest.raises(ApiError):
+        AspClient("https://user:pw@api.test", None)
+
+
+# 28. hints keep --path and quote arguments
+
+
+def test_hints_repeat_explicit_path(project):
+    doc = json.loads(blogus(project, "status", "--path", str(project), "--json").stdout)
+    assert all("--path" in step for step in doc["next"])
+
+
+# 29. rendering keeps values literal
+
+
+def test_render_keeps_backslashes(project):
+    r = blogus(project, "render", "summarize", "--var", r"text=C:\new\1", "--json")
+    assert r"C:\new\1" in json.loads(r.stdout)["data"]["text"]

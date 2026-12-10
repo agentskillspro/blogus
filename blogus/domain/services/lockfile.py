@@ -134,8 +134,20 @@ def load(path: Path) -> Lock:
             next=["blogus lock"],
         )
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise LockInvalid(f"{path.name} is not UTF-8", next=["blogus lock"]) from e
+    lock = parse(text, path.name)
+    lock.path = path
+    return lock
+
+
+def parse(text: str, name: str = "prompts.lock") -> Lock:
+    """A lock from its JSON text (also used for the version in a past commit)."""
+    path = Path(name)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
         raise LockInvalid(
             f"{path.name} is not valid JSON ({e}); if it has merge conflict markers, "
             "resolve them or regenerate it",
@@ -160,7 +172,7 @@ def load(path: Path) -> Lock:
                 "name": name,
                 "legacy_hash": str(info.get("content_hash", "")),
             }
-        return Lock(version=1, entries=entries, path=path, raw=data)
+        return Lock(version=1, entries=entries, path=None, raw=data)
     if version != LOCK_VERSION or type(version) is not int:
         raise LockInvalid(
             f"{path.name} has version {version!r}; this blogus ({__version__}) reads versions 1 and 2",
@@ -169,7 +181,7 @@ def load(path: Path) -> Lock:
     problem = validate(data)
     if problem:
         raise LockInvalid(f"{path.name} is not a valid lock: {problem}", next=["blogus lock"])
-    return Lock(version=2, entries=data["entries"], path=path, raw=data)
+    return Lock(version=2, entries=data["entries"], path=None, raw=data)
 
 
 def write(path: Path, lock: dict) -> bool:

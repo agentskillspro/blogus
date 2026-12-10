@@ -1,11 +1,20 @@
 """Find LLM API calls in JavaScript and TypeScript source.
 
-Regex based: OpenAI and Anthropic SDK calls, the Vercel AI SDK and LangChain.
-Each call is reported once (overlapping patterns are de-duplicated by call
-position) and prompt-like constants it references are folded into its
-prompt text, so editing the constant changes the call's hash.
+Regex based, with a small lexer so text inside comments and string literals is
+never mistaken for a call: OpenAI and Anthropic SDK calls, the Vercel AI SDK
+and LangChain. Each call is reported once.
+
+What is hashed is the call's whole argument list (comments removed, runs of
+whitespace outside strings collapsed), so the system prompt, every message
+and any expression in them count, plus the values of string constants the
+call references by name (all assignments to that name in the file). Values
+built in other modules are not followed.
+
+A `@blogus:<name> sha256:<hex>` comment belongs to the statement directly
+below it.
 """
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,21 +29,13 @@ LLM_CALL_PATTERNS = [
 ]
 
 MARKER_PATTERN = re.compile(
-    r"(?://|/\*|\*)\s*@blogus:(?P<name>[\w.-]+)(?:@v(?P<version>\d+))?(?:\s+sha256:(?P<hash>[a-f0-9]+))?",
-    re.IGNORECASE,
+    r"@blogus:(?P<name>[\w.-]+)(?:@v(?P<version>\d+))?(?:\s+sha256:(?P<hash>[a-fA-F0-9]+))?",
 )
 
-STRING_PATTERNS = [
-    r"`([^`]*)`",
-    r'"([^"\\]*(?:\\.[^"\\]*)*)"',
-    r"'([^'\\]*(?:\\.[^'\\]*)*)'",
-]
-
-PROMPT_VAR = re.compile(
-    r"(?:const|let|var)\s+(\w*(?:prompt|system|instruction|message|template)\w*)\s*(?::\s*\w+\s*)?=",
-    re.IGNORECASE,
+CONST_ASSIGN = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[\w.<>\[\]| ]+\s*)?=\s*"
 )
-
+IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 FUNCTION_PATTERNS = [
     re.compile(r"(?:async\s+)?function\s*\*?\s*(\w+)"),
     re.compile(
@@ -44,8 +45,27 @@ FUNCTION_PATTERNS = [
         r"^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*(\w+)\s*\([^)]*\)\s*(?::\s*[^{]+)?\{"
     ),
 ]
-
 JS_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "function"}
+# A line ending in one of these continues onto the next line.
+CONTINUATION = (
+    "=",
+    "(",
+    ",",
+    "+",
+    "-",
+    "*",
+    "?",
+    ":",
+    "&&",
+    "||",
+    "??",
+    "=>",
+    ".",
+    "await",
+    "return",
+    "new",
+    "[",
+)
 
 
 @dataclass
@@ -61,16 +81,76 @@ class JSDetectedPrompt:
     linked_prompt: str | None
     version_info: str | None
     marker_line: int | None = None
+    stmt_line: int | None = None
+    payload: dict | None = None
     messages: list[dict[str, str]] = field(default_factory=list)
+
+    @property
+    def hash_input(self) -> str:
+        if self.payload is None:
+            return self.prompt_text
+        return json.dumps(self.payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def lex(source: str) -> list[str]:
+    """Per character: 'c' code, 's' string/template literal, 'm' comment."""
+    kinds = ["c"] * len(source)
+    i, n = 0, len(source)
+    template_depth: list[int] = []  # brace depth inside ${...} of template literals
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            j = source.find("\n", i)
+            j = n if j == -1 else j
+            kinds[i:j] = ["m"] * (j - i)
+            i = j
+            continue
+        if ch == "/" and nxt == "*":
+            j = source.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            kinds[i:j] = ["m"] * (j - i)
+            i = j
+            continue
+        if ch in "\"'":
+            j = i + 1
+            while j < n and source[j] != ch and source[j] != "\n":
+                j += 2 if source[j] == "\\" else 1
+            j = min(j + 1, n)
+            kinds[i:j] = ["s"] * (j - i)
+            i = j
+            continue
+        if ch == "`" or (ch == "}" and template_depth and template_depth[-1] == 0):
+            if ch == "}":
+                template_depth.pop()
+            j = i + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == "`":
+                    j += 1
+                    break
+                if source[j] == "$" and j + 1 < n and source[j + 1] == "{":
+                    template_depth.append(0)
+                    j += 2
+                    break
+                j += 1
+            kinds[i:j] = ["s"] * (j - i)
+            i = j
+            continue
+        if template_depth:
+            if ch == "{":
+                template_depth[-1] += 1
+            elif ch == "}":
+                template_depth[-1] -= 1
+        i += 1
+    return kinds
 
 
 class JSPromptParser:
     def __init__(self):
         self.detected_prompts: list[JSDetectedPrompt] = []
-        self._current_file: Path | None = None
-        self._source = ""
-        self._source_lines: list[str] = []
-        self._vars: dict[str, str] = {}
 
     def parse_file(self, file_path: Path) -> list[JSDetectedPrompt]:
         try:
@@ -83,49 +163,147 @@ class JSPromptParser:
         self, source: str, filename: str | Path = "<string>"
     ) -> list[JSDetectedPrompt]:
         self.detected_prompts = []
-        self._current_file = Path(filename)
+        self._file = Path(filename)
         self._source = source
-        self._source_lines = source.splitlines()
-        self._vars = self._prompt_variables()
+        self._lines = source.splitlines()
+        self._kinds = lex(source)
+        self._line_starts = [0]
+        for m in re.finditer("\n", source):
+            self._line_starts.append(m.end())
+        self._used_markers: set[int] = set()
+        self._consts = self._string_constants()
         self._scan_calls()
         self._scan_markers()
-        self.detected_prompts.sort(key=lambda d: d.line_number)
+        self.detected_prompts.sort(key=lambda d: (d.line_number, d.detection_type))
         return self.detected_prompts
 
-    def _line_of(self, pos: int) -> int:
-        return self._source.count("\n", 0, pos) + 1
+    # ----------------------------------------------------------------- helpers
 
-    def _prompt_variables(self) -> dict[str, str]:
-        found = {}
-        for m in PROMPT_VAR.finditer(self._source):
-            value, _ = self._string_at(m.end())
-            if value:
-                found[m.group(1)] = value
+    def _line_of(self, pos: int) -> int:
+        lo, hi = 0, len(self._line_starts) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._line_starts[mid] <= pos:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo + 1
+
+    def _is_code(self, pos: int) -> bool:
+        return 0 <= pos < len(self._kinds) and self._kinds[pos] == "c"
+
+    def _string_literal_at(self, pos: int) -> str | None:
+        """The string/template literal starting at `pos` (after spaces), unquoted."""
+        while pos < len(self._source) and self._source[pos] in " \t\r\n":
+            pos += 1
+        if pos >= len(self._source) or self._source[pos] not in "\"'`" or self._kinds[pos] != "s":
+            return None
+        end = pos
+        while end < len(self._kinds) and self._kinds[end] == "s":
+            end += 1
+        return self._source[pos + 1 : end - 1]
+
+    def _string_constants(self) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for m in CONST_ASSIGN.finditer(self._source):
+            if not self._is_code(m.start()):
+                continue
+            value = self._string_literal_at(m.end())
+            if value is not None:
+                found.setdefault(m.group(1), []).append(value)
         return found
+
+    def _normalized(self, start: int, end: int) -> str:
+        """Source between start and end with comments dropped and code whitespace collapsed."""
+        out: list[str] = []
+        space = False
+        for i in range(start, end):
+            kind = self._kinds[i]
+            ch = self._source[i]
+            if kind == "m":
+                space = True
+                continue
+            if kind == "c" and ch in " \t\r\n":
+                space = True
+                continue
+            if space and out:
+                out.append(" ")
+            space = False
+            out.append(ch)
+        return "".join(out)
+
+    def _call_end(self, open_pos: int) -> int:
+        depth = 0
+        for i in range(open_pos, len(self._source)):
+            if self._kinds[i] != "c":
+                continue
+            ch = self._source[i]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        return len(self._source)
+
+    def _statement_line(self, line: int) -> int:
+        """First line of the statement containing `line` (1-based)."""
+        while line > 1:
+            prev = self._code_text(line - 1).rstrip()
+            if prev == "":
+                break
+            if not prev.endswith(CONTINUATION) and not self._code_text(line).lstrip().startswith(
+                (".", "?.")
+            ):
+                break
+            line -= 1
+        return line
+
+    def _code_text(self, line: int) -> str:
+        """Line `line` with comments and string contents blanked."""
+        start = self._line_starts[line - 1]
+        end = self._line_starts[line] - 1 if line < len(self._line_starts) else len(self._source)
+        return "".join(
+            ch if self._kinds[i] == "c" else ("x" if self._kinds[i] == "s" else " ")
+            for i, ch in enumerate(self._source[start:end], start)
+        )
+
+    # ------------------------------------------------------------------- calls
 
     def _scan_calls(self) -> None:
         claimed: list[tuple[int, int]] = []
         for pattern, api in LLM_CALL_PATTERNS:
             for m in re.finditer(pattern, self._source):
-                if any(start <= m.start() <= end for start, end in claimed):
+                if not self._is_code(m.start()) or any(s <= m.start() < e for s, e in claimed):
                     continue
-                content, end_pos = self._call_block(m.start())
-                claimed.append((m.start(), end_pos))
-                messages = self._messages(content)
-                text = "\n".join(f"[{x['role']}] {x['content']}" for x in messages) or content
-                used = [
-                    name for name in self._vars if re.search(rf"\b{re.escape(name)}\b", content)
-                ]
-                if used:
-                    text += "".join(f"\n[{name}] {self._vars[name]}" for name in sorted(used))
+                open_pos = self._source.index("(", m.start())
+                end = self._call_end(open_pos)
+                claimed.append((m.start(), end))
+                args = self._normalized(open_pos, end)
+                refs = {}
+                for ident in sorted(set(IDENT.findall(self._code_only(open_pos, end)))):
+                    if ident in self._consts:
+                        values = self._consts[ident]
+                        refs[ident] = values[0] if len(values) == 1 else values
+                payload = {"call": args}
+                if refs:
+                    payload["refs"] = refs
                 line = self._line_of(m.start())
-                marker = self._preceding_marker(line)
+                stmt_line = self._statement_line(line)
+                marker = self._marker_above(stmt_line)
+                messages = self._messages(self._source[open_pos:end])
+                display = "\n".join(f"[{x['role']}] {x['content']}" for x in messages) or args
+                if refs:
+                    display += "".join(
+                        f"\n[{k}] {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}"
+                        for k, v in refs.items()
+                    )
                 self.detected_prompts.append(
                     JSDetectedPrompt(
-                        file_path=self._current_file,
+                        file_path=self._file,
                         line_number=line,
-                        end_line=self._line_of(end_pos),
-                        prompt_text=text,
+                        end_line=self._line_of(end - 1),
+                        prompt_text=display,
                         detection_type="llm_call",
                         api_type=api,
                         function_name=self._containing_function(line),
@@ -133,93 +311,79 @@ class JSPromptParser:
                         linked_prompt=marker["name"] if marker else None,
                         version_info=marker["hash"] if marker else None,
                         marker_line=marker["line"] if marker else None,
+                        stmt_line=stmt_line,
+                        payload=payload,
                         messages=messages,
                     )
                 )
 
-    def _scan_markers(self) -> None:
-        used = {d.marker_line for d in self.detected_prompts if d.marker_line}
-        for i, line in enumerate(self._source_lines, 1):
-            if i in used:
+    def _code_only(self, start: int, end: int) -> str:
+        return "".join(
+            ch if self._kinds[i] == "c" else " "
+            for i, ch in enumerate(self._source[start:end], start)
+        )
+
+    def _messages(self, content: str) -> list[dict[str, str]]:
+        msg = re.compile(
+            r"\{\s*role\s*:\s*[\"'](\w+)[\"']\s*,\s*content\s*:\s*([`\"'])(.*?)(?<!\\)\2\s*,?\s*\}",
+            re.DOTALL,
+        )
+        return [{"role": x.group(1), "content": x.group(3)} for x in msg.finditer(content)]
+
+    def _containing_function(self, line: int) -> str | None:
+        for i in range(line - 1, max(-1, line - 60), -1):
+            if i >= len(self._lines):
                 continue
-            m = MARKER_PATTERN.search(line)
+            text = self._code_text(i + 1)
+            for pattern in FUNCTION_PATTERNS:
+                m = pattern.search(text)
+                if m and m.group(1) not in JS_KEYWORDS:
+                    return m.group(1)
+        return None
+
+    # ----------------------------------------------------------------- markers
+
+    def _comment_line(self, line: int) -> bool:
+        text = self._lines[line - 1] if 0 < line <= len(self._lines) else ""
+        stripped = text.strip()
+        if not stripped:
+            return False
+        start = self._line_starts[line - 1] + (len(text) - len(text.lstrip()))
+        return self._kinds[start] == "m"
+
+    def _marker_above(self, stmt_line: int) -> dict | None:
+        line = stmt_line - 1
+        while line >= 1 and self._comment_line(line):
+            if line not in self._used_markers:
+                m = MARKER_PATTERN.search(self._lines[line - 1])
+                if m:
+                    self._used_markers.add(line)
+                    return {
+                        "name": m.group("name"),
+                        "hash": (m.group("hash") or "").lower() or None,
+                        "line": line,
+                    }
+            line -= 1
+        return None
+
+    def _scan_markers(self) -> None:
+        for line in range(1, len(self._lines) + 1):
+            if line in self._used_markers or not self._comment_line(line):
+                continue
+            m = MARKER_PATTERN.search(self._lines[line - 1])
             if m:
                 self.detected_prompts.append(
                     JSDetectedPrompt(
-                        file_path=self._current_file,
-                        line_number=i,
-                        end_line=i,
+                        file_path=self._file,
+                        line_number=line,
+                        end_line=line,
                         prompt_text="",
                         detection_type="marker",
                         api_type=None,
                         function_name=None,
                         variable_name=None,
                         linked_prompt=m.group("name"),
-                        version_info=m.group("hash"),
-                        marker_line=i,
+                        version_info=(m.group("hash") or "").lower() or None,
+                        marker_line=line,
                     )
                 )
-
-    def _call_block(self, start: int) -> tuple[str, int]:
-        """The call's argument list, from its "(" to the matching ")"."""
-        open_pos = self._source.find("(", start)
-        if open_pos == -1:
-            return "", start
-        depth = 0
-        quote = None
-        pos = open_pos
-        while pos < len(self._source):
-            ch = self._source[pos]
-            if quote:
-                if ch == "\\":
-                    pos += 2
-                    continue
-                if ch == quote:
-                    quote = None
-            elif ch in "\"'`":
-                quote = ch
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    break
-            pos += 1
-        return self._source[open_pos : pos + 1], pos
-
-    def _string_at(self, pos: int) -> tuple[str, int]:
-        rest = self._source[pos : pos + 20000]
-        for pattern in STRING_PATTERNS:
-            m = re.match(r"\s*" + pattern, rest, re.DOTALL)
-            if m:
-                return m.group(1), pos + m.end()
-        return "", pos
-
-    def _messages(self, content: str) -> list[dict[str, str]]:
-        m = re.search(r"messages\s*:\s*\[(.*)\]", content, re.DOTALL)
-        if not m:
-            return []
-        msg = re.compile(
-            r"\{\s*role\s*:\s*[\"'](\w+)[\"']\s*,\s*content\s*:\s*([`\"'])(.*?)(?<!\\)\2\s*,?\s*\}",
-            re.DOTALL,
-        )
-        return [{"role": x.group(1), "content": x.group(3)} for x in msg.finditer(m.group(1))]
-
-    def _containing_function(self, line_number: int) -> str | None:
-        for i in range(line_number - 1, max(-1, line_number - 60), -1):
-            if i >= len(self._source_lines):
-                continue
-            line = self._source_lines[i]
-            for pattern in FUNCTION_PATTERNS:
-                m = pattern.search(line)
-                if m and m.group(1) not in JS_KEYWORDS:
-                    return m.group(1)
-        return None
-
-    def _preceding_marker(self, line_number: int) -> dict | None:
-        for i in range(line_number - 2, max(-1, line_number - 7), -1):
-            if 0 <= i < len(self._source_lines):
-                m = MARKER_PATTERN.search(self._source_lines[i])
-                if m:
-                    return {"name": m.group("name"), "hash": m.group("hash"), "line": i + 1}
-        return None

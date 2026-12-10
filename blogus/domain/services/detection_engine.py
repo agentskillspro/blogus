@@ -124,8 +124,16 @@ def scan(
     exclude: list[str] | None = None,
 ) -> ScanResult:
     root = Path(root)
-    files = list_files(root, exclude)
+    skipped: list[str] = []
+    files = list_files(root, exclude, skipped)
     result = ScanResult(root=root)
+    for rel in skipped:
+        result.problems.append(
+            ScanProblem(
+                rel.encode("utf-8", "replace").decode("utf-8"),
+                "file name has a newline, backslash or invalid UTF-8; blogus skips it",
+            )
+        )
 
     if "prompt-file" in kinds:
         _scan_prompt_files(root, files, result)
@@ -234,7 +242,7 @@ def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
                 "typescript" if rel.endswith((".ts", ".tsx", ".mts", ".cts")) else "javascript"
             )
 
-        used_ids: dict[str, int] = {}
+        taken: set[str] = set()
         for d in detections:
             if d.detection_type == "marker":
                 result.markers.append(Marker(rel, d.line_number, d.linked_prompt, d.version_info))
@@ -245,15 +253,25 @@ def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
                 else None
             )
             base = (marker.name if marker else None) or d.function_name or d.api_type or "call"
-            used_ids[base] = used_ids.get(base, 0) + 1
-            suffix = "" if used_ids[base] == 1 else f"-{used_ids[base]}"
+            artifact_id, n = f"{rel}#{base}", 2
+            while artifact_id in taken:
+                artifact_id, n = f"{rel}#{base}-{n}", n + 1
+            if marker and artifact_id != f"{rel}#{marker.name}":
+                result.problems.append(
+                    ScanProblem(
+                        rel,
+                        f"marker name {marker.name!r} is used twice in this file",
+                        d.marker_line,
+                    )
+                )
+            taken.add(artifact_id)
             result.artifacts.append(
                 Artifact(
-                    id=f"{rel}#{base}{suffix}",
+                    id=artifact_id,
                     kind="code",
                     path=rel,
                     name=marker.name if marker else None,
-                    sha256=hashing.hash_text(d.prompt_text),
+                    sha256=hashing.hash_text(d.hash_input),
                     api=d.api_type,
                     symbol=d.function_name,
                     language=language,
@@ -261,22 +279,40 @@ def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
                     end_line=d.end_line,
                     marker=marker,
                     text=d.prompt_text,
+                    meta={"stmt_line": d.stmt_line or d.line_number},
                 )
             )
 
 
+class MarkerInsertError(Exception):
+    pass
+
+
 def insert_marker(root: Path, artifact: Artifact, name: str) -> str:
-    """Add `@blogus:<name> sha256:<hash>` above a code artifact. Returns the marker text."""
+    """Add `@blogus:<name> sha256:<hash>` above the statement holding a code artifact.
+
+    Python files are re-parsed before writing; if the comment would break the
+    file, nothing is written and MarkerInsertError says why.
+    """
+    import ast
+
     marker = f"@blogus:{name} sha256:{artifact.sha256[:16]}"
     path = root / artifact.path
     raw = path.read_bytes().decode("utf-8")
     newline = "\r\n" if "\r\n" in raw else "\n"
     lines = raw.splitlines()
-    target = lines[artifact.line - 1]
+    at = int(artifact.meta.get("stmt_line") or artifact.line) - 1
+    target = lines[at]
     indent = target[: len(target) - len(target.lstrip())]
     comment = "#" if artifact.language == "python" else "//"
-    lines.insert(artifact.line - 1, f"{indent}{comment} {marker}")
-    path.write_bytes(
-        (newline.join(lines) + (newline if raw.endswith(("\n", "\r")) else "")).encode("utf-8")
-    )
+    lines.insert(at, f"{indent}{comment} {marker}")
+    text = newline.join(lines) + (newline if raw.endswith(("\n", "\r")) else "")
+    if artifact.language == "python":
+        try:
+            ast.parse(text)
+        except SyntaxError as e:
+            raise MarkerInsertError(
+                f"a comment at line {at + 1} would break the file ({e.msg})"
+            ) from None
+    path.write_bytes(text.encode("utf-8"))
     return marker

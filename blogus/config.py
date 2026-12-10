@@ -5,6 +5,7 @@ Every resolved value remembers where it came from so `blogus config` can say.
 """
 
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,14 @@ class Config:
     exclude: list[str] = field(default_factory=list)
     kinds: tuple[str, ...] = KINDS
     file: dict = field(default_factory=dict)
+    explicit: bool = False  # chosen with --path, so hints must repeat it
+
+    def cmd(self, *args: str) -> str:
+        """A blogus command line for this project, quoted for a POSIX shell."""
+        parts = ["blogus", *args]
+        if self.explicit:
+            parts += ["--path", str(self.root)]
+        return shlex.join(parts)
 
     @property
     def blogus_dir(self) -> Path:
@@ -87,14 +96,31 @@ def _git_root(start: Path) -> Path | None:
 
 
 def find_root(start: Path | None = None) -> Path:
-    """The project: nearest folder with .blogus/, else the git root, else `start`."""
+    """The project: the nearest folder with .blogus/ inside the current git
+    repository (never crossing into an enclosing one), else the git root, else
+    `start`."""
     start = Path(start or Path.cwd()).resolve()
     if start.is_file():
         start = start.parent
+    git_root = _git_root(start)
     for candidate in (start, *start.parents):
         if (candidate / BLOGUS_DIR).is_dir():
             return candidate
-    return _git_root(start) or start
+        if git_root is not None and candidate == git_root.resolve():
+            break
+    return git_root or start
+
+
+def project_root(path: str | Path | None) -> tuple[Path, bool]:
+    """(root, explicit). An explicit path is the project root exactly."""
+    if path is None:
+        return find_root(), False
+    root = Path(path).expanduser()
+    if not root.is_dir():
+        raise InvalidInput(
+            f"--path {path} is not a directory", next=["blogus --help"], code="bad_path"
+        )
+    return root.resolve(), True
 
 
 def _env(name: str) -> str | None:
@@ -133,8 +159,29 @@ def load_config(root: Path) -> Config:
 
     scan = data.get("scan") if isinstance(data.get("scan"), dict) else {}
     lock = data.get("lock") if isinstance(data.get("lock"), dict) else {}
-    exclude = [str(p) for p in (scan.get("exclude") or [])]
-    kinds = tuple(lock.get("kinds") or KINDS)
+
+    def str_list(value, key: str) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            return list(value)
+        raise InvalidInput(
+            f"{key} in {BLOGUS_DIR}/{CONFIG_FILE} must be a list of strings",
+            next=[f"edit {BLOGUS_DIR}/{CONFIG_FILE}"],
+            code="config_invalid",
+        )
+
+    for key in ("default", "judge"):
+        if model_section.get(key) is not None and not isinstance(model_section[key], str):
+            raise InvalidInput(
+                f"model.{key} in {BLOGUS_DIR}/{CONFIG_FILE} must be a string",
+                next=[f"edit {BLOGUS_DIR}/{CONFIG_FILE}"],
+                code="config_invalid",
+            )
+    exclude = str_list(scan.get("exclude"), "scan.exclude")
+    kinds = tuple(str_list(lock.get("kinds"), "lock.kinds") or KINDS)
     unknown = [k for k in kinds if k not in KINDS]
     if unknown:
         raise InvalidInput(

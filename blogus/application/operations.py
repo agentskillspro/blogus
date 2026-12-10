@@ -7,6 +7,7 @@ prompt, never print and only write files when the caller asked them to.
 import importlib.util
 import os
 import re
+import shlex
 from pathlib import Path
 
 from blogus.application.result import Finding, Result
@@ -18,11 +19,17 @@ from blogus.config import (
     KINDS,
     LOCK_FILE,
     Config,
-    find_root,
     load_config,
+    project_root,
 )
 from blogus.domain.services import lockfile
-from blogus.domain.services.detection_engine import Artifact, ScanResult, insert_marker, scan
+from blogus.domain.services.detection_engine import (
+    Artifact,
+    MarkerInsertError,
+    ScanResult,
+    insert_marker,
+    scan,
+)
 from blogus.domain.services.hashing import hash_matches
 from blogus.domain.services.prompt_parser import (
     ModelConfig,
@@ -50,8 +57,12 @@ PROVIDER_KEYS = (
 )
 
 
-def project(path: Path | None = None) -> Config:
-    return load_config(find_root(path))
+def project(path: str | Path | None = None) -> Config:
+    """The project a command acts on: --path exactly, else discovered from the cwd."""
+    root, explicit = project_root(path)
+    cfg = load_config(root)
+    cfg.explicit = explicit
+    return cfg
 
 
 def _scan(cfg: Config, kinds: tuple[str, ...] | None = None) -> ScanResult:
@@ -85,16 +96,16 @@ def status(cfg: Config) -> Result:
             s: sum(1 for c in changes if c.status == s) for s in ("changed", "added", "removed")
         }
         if changes:
-            nxt = ["blogus verify", "blogus diff", "blogus lock"]
+            nxt = [cfg.cmd("verify"), cfg.cmd("diff"), cfg.cmd("lock")]
         elif lock.is_legacy:
-            nxt = ["blogus lock"]
+            nxt = [cfg.cmd("lock")]
         else:
-            nxt = ["blogus verify"]
+            nxt = [cfg.cmd("verify")]
     else:
         nxt = (
-            ["blogus scan", "blogus lock"]
+            [cfg.cmd("scan"), cfg.cmd("lock")]
             if result.artifacts
-            else ["blogus new <name>", "blogus scan"]
+            else [cfg.cmd("new") + " <name>", cfg.cmd("scan")]
         )
     return Result("status", data, [], nxt)
 
@@ -106,7 +117,7 @@ def scan_op(cfg: Config, kinds: tuple[str, ...] | None = None) -> Result:
     result = _scan(cfg, kinds)
     findings = [
         Finding(
-            "scan.unreadable", "warning", p.message, path=p.path, line=p.line, next="blogus check"
+            "scan.unreadable", "warning", p.message, path=p.path, line=p.line, next=cfg.cmd("check")
         )
         for p in result.problems
     ]
@@ -118,7 +129,7 @@ def scan_op(cfg: Config, kinds: tuple[str, ...] | None = None) -> Result:
             {"path": m.path, "line": m.line, "name": m.name, "hash": m.hash} for m in result.markers
         ],
     }
-    nxt = ["blogus lock"] if result.artifacts and not cfg.lock_path.is_file() else []
+    nxt = [cfg.cmd("lock")] if result.artifacts and not cfg.lock_path.is_file() else []
     return Result("scan", data, findings, nxt)
 
 
@@ -140,7 +151,7 @@ def list_prompts(cfg: Config) -> Result:
                 }
             )
         prompts.append(item)
-    nxt = [] if prompts else ["blogus new <name>"]
+    nxt = [] if prompts else [cfg.cmd("new") + " <name>"]
     return Result("list", {"prompts": prompts}, [], nxt)
 
 
@@ -171,7 +182,7 @@ def resolve(result: ScanResult, ref: str) -> Artifact:
         )
     raise InvalidInput(
         f"{ref!r} matches {len(candidates)} things: " + ", ".join(sorted(a.id for a in candidates)),
-        next=[f"blogus show {sorted(a.id for a in candidates)[0]}"],
+        next=[shlex.join(["blogus", "show", sorted(a.id for a in candidates)[0]])],
         code="ambiguous",
     )
 
@@ -204,9 +215,9 @@ def show(cfg: Config, ref: str) -> Result:
         data["model"] = parsed.metadata.model.id
     nxt = []
     if data["lock"]["matches"] is False:
-        nxt = [f"blogus diff {a.id}", "blogus lock"]
+        nxt = [cfg.cmd("diff", a.id), cfg.cmd("lock")]
     elif not data["lock"]["locked"]:
-        nxt = ["blogus lock"]
+        nxt = [cfg.cmd("lock")]
     return Result("show", data, [], nxt)
 
 
@@ -232,7 +243,9 @@ def prepare(cfg: Config, name: str, values: dict[str, str]):
     a = resolve(result, name)
     parsed = result.prompt_files.get(a.path)
     if parsed is None:
-        raise InvalidInput(f"{a.path} does not parse", next=["blogus check"], code="prompt_invalid")
+        raise InvalidInput(
+            f"{a.path} does not parse", next=[cfg.cmd("check")], code="prompt_invalid"
+        )
     parser = PromptParser()
     defaults = {v.name: v.default for v in parsed.metadata.variables if v.default is not None}
     merged = {**defaults, **values}
@@ -240,10 +253,9 @@ def prepare(cfg: Config, name: str, values: dict[str, str]):
     used = set(parser.extract_variables(parsed.content))
     missing = sorted((required | used) - set(merged))
     if missing:
-        example = " ".join(f"--var {m}=..." for m in missing)
         raise InvalidInput(
             f"{a.name} needs {', '.join(missing)}",
-            next=[f"blogus render {a.name} {example}"],
+            next=[cfg.cmd("render", a.name, *[x for m in missing for x in ("--var", f"{m}=...")])],
             code="missing_variables",
         )
     messages = parser.to_messages(parsed.blocks, merged)
@@ -336,7 +348,7 @@ def check(cfg: Config, strict: bool = False) -> Result:
                     path=a.path,
                     line=a.marker.line,
                     kind=a.kind,
-                    next="blogus fix --yes",
+                    next=cfg.cmd("fix", "--yes"),
                 )
             )
         elif not a.marker:
@@ -348,7 +360,7 @@ def check(cfg: Config, strict: bool = False) -> Result:
                     path=a.path,
                     line=a.line,
                     kind=a.kind,
-                    next="blogus fix",
+                    next=cfg.cmd("fix"),
                 )
             )
     for m in result.markers:
@@ -421,12 +433,12 @@ def lock(cfg: Config, mode: str = "write") -> Result:
                 "error",
                 f"{BLOGUS_DIR}/{LOCK_FILE} is out of date ({len(changes)} change(s))",
                 path=f"{BLOGUS_DIR}/{LOCK_FILE}",
-                next="blogus lock",
+                next=cfg.cmd("lock"),
             )
         )
-        nxt = ["blogus diff", "blogus lock"]
+        nxt = [cfg.cmd("diff"), cfg.cmd("lock")]
     elif mode == "dry-run" and not up_to_date:
-        nxt = ["blogus lock"]
+        nxt = [cfg.cmd("lock")]
     return Result("lock", data, findings, nxt)
 
 
@@ -451,7 +463,7 @@ def verify(cfg: Config) -> Result:
                     f"{_label(c)} changed since it was locked{detail}",
                     path=c.path,
                     kind=c.kind,
-                    next=f"blogus diff {c.id}",
+                    next=cfg.cmd("diff", c.id),
                 )
             )
         elif c.status == "removed":
@@ -462,7 +474,7 @@ def verify(cfg: Config) -> Result:
                     f"{_label(c)} is in the lock but no longer exists",
                     path=c.path,
                     kind=c.kind,
-                    next="blogus lock",
+                    next=cfg.cmd("lock"),
                 )
             )
         else:
@@ -473,7 +485,7 @@ def verify(cfg: Config) -> Result:
                     f"{_label(c)} is new and not in the lock",
                     path=c.path,
                     kind=c.kind,
-                    next=f"blogus show {c.id}",
+                    next=cfg.cmd("show", c.id),
                 )
             )
     if lk.is_legacy:
@@ -484,7 +496,7 @@ def verify(cfg: Config) -> Result:
                 "prompts.lock is version 1 (blogus 0.3): only .prompt files are covered. "
                 "`blogus lock` upgrades it to cover skills, agent instructions and code",
                 path=f"{BLOGUS_DIR}/{LOCK_FILE}",
-                next="blogus lock",
+                next=cfg.cmd("lock"),
             )
         )
     data = {
@@ -493,7 +505,7 @@ def verify(cfg: Config) -> Result:
         "kinds": list(cfg.kinds),
         "changes": [c.to_dict() for c in changes],
     }
-    nxt = ["blogus diff", "blogus lock"] if changes else []
+    nxt = [cfg.cmd("diff"), cfg.cmd("lock")] if changes else []
     return Result("verify", data, findings, nxt)
 
 
@@ -519,10 +531,22 @@ def diff(cfg: Config, ref: str | None = None) -> Result:
     if not repo.is_git_repo:
         raise InvalidInput(
             "diff needs a git repository to know what the locked versions looked like",
-            next=["blogus verify"],
+            next=[cfg.cmd("verify")],
             code="not_a_git_repo",
         )
-    lk = lockfile.load(cfg.lock_path)
+    lockfile.load(cfg.lock_path)  # a missing or broken lock is the first thing to fix
+    base = lock_commit(cfg)
+    base_note = None
+    if base is None:
+        lk = lockfile.load(cfg.lock_path)
+        base = "HEAD" if repo.head() else None
+        base_note = "prompts.lock is not committed yet: showing changes against it and HEAD"
+    else:
+        # The reviewed state is the lock as committed, not the working copy.
+        text = repo.file_at(base, f"{BLOGUS_DIR}/{LOCK_FILE}")
+        lk = lockfile.parse(text or "", LOCK_FILE)
+        if repo.is_dirty([f"{BLOGUS_DIR}/{LOCK_FILE}"]):
+            base_note = "prompts.lock has uncommitted edits: comparing with its last commit"
     result = _scan(cfg)
     changes = lockfile.compare(lk, result, cfg.kinds)
     if ref:
@@ -536,29 +560,39 @@ def diff(cfg: Config, ref: str | None = None) -> Result:
         ]
         if not matched and target is None:
             raise NotFound(
-                f"nothing named {ref!r} in the project or the lock", next=["blogus verify"]
+                f"nothing named {ref!r} in the project or the lock", next=[cfg.cmd("verify")]
             )
         changes = matched or [
             lockfile.Change(target.id, "unchanged", target.kind, target.path, target.name)
         ]
-    base = lock_commit(cfg)
-    base_note = None
-    if base is None:
-        base, base_note = "HEAD", "prompts.lock is not committed yet; comparing with HEAD"
-    elif repo.is_dirty([f"{BLOGUS_DIR}/{LOCK_FILE}"]):
-        base_note = "prompts.lock has uncommitted edits; comparing with its last commit"
     items = []
     for c in changes:
         paths = _git_paths(c)
+        patch, untracked = "", ""
         try:
-            patch = repo._run(
-                ["diff", "--no-color", "--no-ext-diff", base, "--", *paths], check=False
-            )
+            if base:
+                patch = repo._run(
+                    ["diff", "--no-color", "--no-ext-diff", base, "--", *paths], check=False
+                )
             untracked = repo._run(
                 ["ls-files", "--others", "--exclude-standard", "--", *paths], check=False
             )
+            for new_file in [p for p in untracked.splitlines() if p]:
+                # New files have no history: show their whole content as added.
+                patch += repo._run(
+                    [
+                        "diff",
+                        "--no-color",
+                        "--no-ext-diff",
+                        "--no-index",
+                        "--",
+                        "/dev/null",
+                        new_file,
+                    ],
+                    check=False,
+                )
         except Exception:
-            patch, untracked = "", ""
+            pass
         item = c.to_dict()
         item["patch"] = patch
         new_files = [p for p in untracked.splitlines() if p]
@@ -566,7 +600,7 @@ def diff(cfg: Config, ref: str | None = None) -> Result:
             item["untracked_files"] = new_files
         items.append(item)
     data = {"base": base, "note": base_note, "changes": items}
-    nxt = ["blogus lock"] if any(c.status != "unchanged" for c in changes) else []
+    nxt = [cfg.cmd("lock")] if any(c.status != "unchanged" for c in changes) else []
     return Result("diff", data, [], nxt)
 
 
@@ -592,6 +626,9 @@ def _marker_name(a: Artifact, taken: set[str]) -> str:
     return name
 
 
+MARKER_RE = re.compile(r"@blogus:[\w.-]+(?:@v\d+)?(?:\s+sha256:[a-fA-F0-9]+)?")
+
+
 def fix(cfg: Config, apply: bool) -> Result:
     result = _scan(cfg, ("code",))
     taken = {a.marker.name for a in result.artifacts if a.marker and a.marker.name}
@@ -615,26 +652,40 @@ def fix(cfg: Config, apply: bool) -> Result:
                 "action": "add",
                 "id": a.id,
                 "path": a.path,
-                "line": a.line,
+                "line": int(a.meta.get("stmt_line") or a.line),
                 "marker": f"@blogus:{name} sha256:{a.sha256[:16]}",
                 "_artifact": a,
                 "_name": name,
             }
         )
     applied = 0
+    findings: list[Finding] = []
     if apply:
         # Bottom-up per file so earlier insertions don't shift later lines.
         for item in sorted(plan, key=lambda p: (p["path"], -p["line"])):
             path = cfg.root / item["path"]
             if item["action"] == "add":
-                insert_marker(cfg.root, item["_artifact"], item["_name"])
+                try:
+                    insert_marker(cfg.root, item["_artifact"], item["_name"])
+                except MarkerInsertError as e:
+                    item["skipped"] = str(e)
+                    findings.append(
+                        Finding(
+                            "fix.skipped",
+                            "warning",
+                            f"no marker added: {e}",
+                            path=item["path"],
+                            line=item["line"],
+                            kind="code",
+                        )
+                    )
+                    continue
             else:
-                lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+                # Bytes in, bytes out: keep the file's line endings exactly.
+                lines = path.read_bytes().decode("utf-8").splitlines(keepends=True)
                 i = item["line"] - 1
-                lines[i] = re.sub(
-                    r"@blogus:[\w.-]+(?:@v\d+)?(?:\s+sha256:[a-f0-9]+)?", item["marker"], lines[i]
-                )
-                path.write_text("".join(lines), encoding="utf-8")
+                lines[i] = MARKER_RE.sub(item["marker"], lines[i], count=1)
+                path.write_bytes("".join(lines).encode("utf-8"))
             applied += 1
     for item in plan:
         item.pop("_artifact", None)
@@ -643,10 +694,10 @@ def fix(cfg: Config, apply: bool) -> Result:
     if not plan:
         nxt = []
     elif apply:
-        nxt = ["blogus lock"]
+        nxt = [cfg.cmd("lock")]
     else:
-        nxt = ["blogus fix --yes"]
-    return Result("fix", data, [], nxt)
+        nxt = [cfg.cmd("fix", "--yes")]
+    return Result("fix", data, findings, nxt)
 
 
 # ----------------------------------------------------------------------- init
@@ -674,13 +725,27 @@ Summarize in three bullet points:
 
 def init(path: Path | None, force: bool = False, examples: bool = False) -> Result:
     root = Path(path or Path.cwd()).resolve()
-    cfg = load_config(root)
+    if path is not None and not root.is_dir():
+        raise InvalidInput(
+            f"--path {path} is not a directory", next=["blogus init"], code="bad_path"
+        )
+    # Paths only: the existing config may be the broken thing --force replaces.
+    cfg = Config(
+        root=root,
+        initialized=(root / BLOGUS_DIR).is_dir(),
+        model=None,
+        judge=None,
+        explicit=path is not None,
+    )
     existed = cfg.config_path.is_file()
     created: list[str] = []
     if existed and not force:
         data = {"root": str(root), "already_initialized": True, "created": []}
         return Result(
-            "init", data, [], ["blogus lock"] if not cfg.lock_path.is_file() else ["blogus status"]
+            "init",
+            data,
+            [],
+            [cfg.cmd("lock")] if not cfg.lock_path.is_file() else [cfg.cmd("status")],
         )
     cfg.blogus_dir.mkdir(parents=True, exist_ok=True)
     cfg.config_path.write_text(CONFIG_TEMPLATE.format(model=DEFAULT_MODEL), encoding="utf-8")
@@ -692,7 +757,7 @@ def init(path: Path | None, force: bool = False, examples: bool = False) -> Resu
             example.write_text(EXAMPLE_PROMPT, encoding="utf-8")
             created.append("prompts/summarize.prompt")
     data = {"root": str(root), "already_initialized": existed, "created": created}
-    return Result("init", data, [], ["blogus lock", f"add `blogus verify` to CI: {DOCS}ci/"])
+    return Result("init", data, [], [cfg.cmd("lock"), f"add `blogus verify` to CI: {DOCS}ci/"])
 
 
 # ------------------------------------------------------------------------ new
@@ -711,14 +776,16 @@ def new_prompt(
         raise InvalidInput(
             f"{name!r} is not a valid prompt name: use lowercase letters, digits, '-', '_' or '.'",
             next=[
-                f"blogus new {re.sub(r'[^a-z0-9._-]+', '-', name.lower()).strip('-') or 'my-prompt'}"
+                cfg.cmd(
+                    "new", re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-") or "my-prompt"
+                )
             ],
         )
     path = cfg.root / directory / f"{name}.prompt"
     rel = path.relative_to(cfg.root).as_posix()
     if path.exists() and not force:
         raise AlreadyExists(
-            f"{rel} already exists", next=[f"blogus show {name}", f"blogus new {name} --force"]
+            f"{rel} already exists", next=[cfg.cmd("show", name), cfg.cmd("new", name, "--force")]
         )
     body = (
         content
@@ -741,8 +808,8 @@ def new_prompt(
         data,
         [],
         [
-            f"blogus render {name}" + "".join(f" --var {v.name}=..." for v in variables),
-            "blogus lock",
+            cfg.cmd("render", name, *[x for v in variables for x in ("--var", f"{v.name}=...")]),
+            cfg.cmd("lock"),
         ],
     )
 

@@ -132,9 +132,10 @@ class Server:
             "blogus_render": lambda a: ops.render(
                 self._cfg(a), a["name"], _str_dict(a.get("vars"))
             ),
-            "blogus_check": lambda a: ops.check(self._cfg(a), bool(a.get("strict"))),
+            "blogus_check": lambda a: ops.check(self._cfg(a), a.get("strict") is True),
+            # Only an explicit boolean false writes.
             "blogus_lock": lambda a: ops.lock(
-                self._cfg(a), "dry-run" if a.get("dry_run", True) else "write"
+                self._cfg(a), "write" if a.get("dry_run", True) is False else "dry-run"
             ),
         }
         if allow_llm:
@@ -156,11 +157,18 @@ class Server:
     def handle(self, msg: dict) -> dict | None:
         method = msg.get("method")
         mid = msg.get("id")
-        if mid is None:  # notification
+        if "id" not in msg:  # notification: never answered
             return None
+        if not isinstance(method, str):
+            return _err(mid, -32600, "invalid request: method must be a string")
+        params = msg.get("params", {})
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return _err(mid, -32602, "params must be an object")
         try:
             if method == "initialize":
-                requested = (msg.get("params") or {}).get("protocolVersion")
+                requested = params.get("protocolVersion")
                 version = requested if requested in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[0]
                 return _ok(
                     mid,
@@ -176,24 +184,26 @@ class Server:
             if method == "tools/list":
                 return _ok(mid, {"tools": self.tools})
             if method == "tools/call":
-                return _ok(mid, self.call(msg.get("params") or {}))
+                return _ok(mid, self.call(params))
             if method in ("resources/list", "prompts/list"):
                 return _ok(mid, {method.split("/")[0]: []})
             return _err(mid, -32601, f"method not found: {method}")
         except _InvalidParams as e:
             return _err(mid, -32602, str(e))
+        except Exception as e:  # one bad request must not stop the server
+            traceback.print_exc(file=sys.stderr)
+            return _err(mid, -32603, f"internal error: {type(e).__name__}")
 
     def call(self, params: dict) -> dict:
         name = params.get("name")
-        args = params.get("arguments") or {}
-        if name not in self.handlers:
-            raise _InvalidParams(f"unknown tool: {name}")
+        args = params.get("arguments")
+        args = {} if args is None else args
+        if not isinstance(name, str) or name not in self.handlers:
+            raise _InvalidParams(f"unknown tool: {name!r}")
         if not isinstance(args, dict):
             raise _InvalidParams("arguments must be an object")
         tool = next(t for t in self.tools if t["name"] == name)
-        missing = [r for r in tool["inputSchema"]["required"] if r not in args]
-        if missing:
-            raise _InvalidParams(f"{name} needs {', '.join(missing)}")
+        _check_args(name, tool["inputSchema"], args)
         command = name.removeprefix("blogus_")
         try:
             doc = self.handlers[name](args).envelope()
@@ -216,6 +226,32 @@ class Server:
 
 class _InvalidParams(Exception):
     pass
+
+
+def _check_args(tool: str, schema: dict, args: dict) -> None:
+    """Enforce the tool's input schema: known keys, required keys, JSON types."""
+    props = schema["properties"]
+    unknown = sorted(set(args) - set(props))
+    if unknown:
+        raise _InvalidParams(f"{tool}: unknown argument {unknown[0]!r}")
+    missing = [r for r in schema["required"] if r not in args]
+    if missing:
+        raise _InvalidParams(f"{tool} needs {', '.join(missing)}")
+    for key, value in args.items():
+        spec = props[key]
+        kind = spec.get("type")
+        ok = {
+            "string": isinstance(value, str),
+            "boolean": isinstance(value, bool),
+            "array": isinstance(value, list) and all(isinstance(v, str) for v in value),
+            "object": isinstance(value, dict)
+            and all(isinstance(v, (str, int, float, bool)) for v in value.values()),
+        }.get(kind, True)
+        if not ok:
+            raise _InvalidParams(f"{tool}: {key} must be a {kind}")
+        enum = spec.get("items", {}).get("enum") if kind == "array" else None
+        if enum and any(v not in enum for v in value):
+            raise _InvalidParams(f"{tool}: {key} values must be among {', '.join(enum)}")
 
 
 def _str_dict(value) -> dict[str, str]:

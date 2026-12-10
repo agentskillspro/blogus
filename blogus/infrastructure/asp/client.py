@@ -29,6 +29,12 @@ def user_agent() -> str:
 
 def check_transport(base: str) -> None:
     parts = urlsplit(base)
+    if parts.username or parts.password:
+        raise ApiError(
+            "ASP_API_URL must not contain credentials; use ASP_API_KEY for the token",
+            next=["set ASP_API_URL to https://host without user:password@"],
+            code="insecure_endpoint",
+        )
     if parts.scheme == "https":
         return
     if parts.scheme == "http" and (parts.hostname or "") in LOCAL_HOSTS:
@@ -95,6 +101,9 @@ class AspClient:
     def request(
         self, method: str, path: str, *, json=None, params=None, headers=None, ok=(200, 201)
     ) -> httpx.Response:
+        # Only ever this client's own base URL: the token never goes anywhere else.
+        if not path.startswith("/") or path.startswith("//"):
+            raise ValueError("AspClient only requests paths on its own base URL")
         attempts = 4 if method == "GET" else 1
         for attempt in range(attempts):
             try:
@@ -120,6 +129,8 @@ class AspClient:
 
     def _error(self, resp: httpx.Response, path: str) -> ApiError:
         status, msg = resp.status_code, _message(resp)
+        if self.token:
+            msg = msg.replace(self.token, "***")  # never echo a credential the server reflected
         detail = f": {msg}" if msg else ""
         if 300 <= status < 400:
             return ApiError(

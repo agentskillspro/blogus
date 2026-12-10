@@ -116,6 +116,23 @@ def markdown_summary(result: Result) -> str:
     return "".join(lines) + "\n"
 
 
+def read_stdin(what: str) -> str:
+    """Read all of stdin for an explicit '-' argument; never wait on a terminal."""
+    stream = sys.stdin
+    try:
+        is_tty = stream is None or stream.isatty()
+    except (AttributeError, ValueError):
+        is_tty = True
+    if is_tty:
+        from blogus.shared.exceptions import InvalidInput
+
+        raise InvalidInput(
+            f"{what} '-' reads standard input, which is a terminal here; pipe the content in",
+            next=[f"echo '...' | blogus ... {what} -"],
+        )
+    return stream.read()
+
+
 def json_option(fn):
     return click.option(
         "--json", "as_json", is_flag=True, help="Print one JSON document (for scripts and agents)."
@@ -149,7 +166,14 @@ def run(name: str, render: Callable[[Result, Out], None] | None = None, fmt_opti
                 emit_error(out, name, e.to_dict())
                 ctx.exit(2)
             except KeyboardInterrupt:
-                out.note("interrupted")
+                if out.json:
+                    out.dump(
+                        error_envelope(
+                            name, {"code": "interrupted", "message": "interrupted", "next": []}
+                        )
+                    )
+                else:
+                    out.note("interrupted")
                 ctx.exit(130)
             except click.exceptions.Exit:
                 raise
@@ -166,10 +190,11 @@ def run(name: str, render: Callable[[Result, Out], None] | None = None, fmt_opti
                     },
                 )
                 ctx.exit(2)
-            if fmt == "github":
-                github_annotations(result)
-            elif out.json:
+            # --json wins over --format: one JSON document is the contract.
+            if out.json:
                 out.dump(result.envelope())
+            elif fmt == "github":
+                github_annotations(result)
             else:
                 if render:
                     render(result, out)

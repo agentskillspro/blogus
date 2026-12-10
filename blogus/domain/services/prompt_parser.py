@@ -219,6 +219,10 @@ class PromptParser:
         if isinstance(var_data, list):
             for v in var_data:
                 if isinstance(v, dict):
+                    if not isinstance(v.get("name"), str) or not v.get("name"):
+                        raise PromptParseError(
+                            f"every variable needs a string name, got {v.get('name')!r}"
+                        )
                     variables.append(
                         PromptVariable(
                             name=v.get("name", ""),
@@ -303,12 +307,13 @@ class PromptParser:
 
         result = self.CONDITIONAL_PATTERN.sub(replace_conditional, result)
 
-        # Then substitute variables
-        for var_name, var_value in values.items():
-            pattern = rf"\{{\{{\s*{re.escape(var_name)}\s*\}}\}}"
-            result = re.sub(pattern, str(var_value), result)
+        # Then substitute variables. A function replacement keeps values
+        # literal: backslashes and "\\1" in a value are not regex escapes.
+        def replace_variable(match):
+            name = match.group(1)
+            return str(values[name]) if name in values else match.group(0)
 
-        return result
+        return self.VARIABLE_PATTERN.sub(replace_variable, result)
 
     def to_messages(
         self, blocks: list[ConversationBlock], values: dict[str, str] | None = None
@@ -325,9 +330,7 @@ class PromptParser:
         """
         messages = []
         for block in blocks:
-            content = block.content
-            if values:
-                content = self.render(content, values)
+            content = self.render(block.content, values or {})
             messages.append({"role": block.role, "content": content})
         return messages
 

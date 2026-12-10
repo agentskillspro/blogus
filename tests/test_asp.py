@@ -228,5 +228,10 @@ def test_push_posts_lock_with_idempotency_key(git_project, monkeypatch):
 
 def test_sanitize_remote():
     assert sanitize_remote("https://x:tok@github.com/a/b.git") == "https://github.com/a/b.git"
-    assert sanitize_remote("ssh://git@host/a.git") == "ssh://host/a.git"
+    assert (
+        sanitize_remote("ssh://git@host/a.git") == "ssh://git@host/a.git"
+    )  # a user name, not a secret
+    assert sanitize_remote("ssh://git:pw@host/a.git") == "ssh://host/a.git"
+    assert sanitize_remote("HTTPS://u:s@Example.org/r.git") == "https://example.org/r.git"
+    assert sanitize_remote("https://u:p@ss@example.org/r.git?t=1") == "https://example.org/r.git"
     assert sanitize_remote("git@github.com:a/b.git") == "git@github.com:a/b.git"
