@@ -42,7 +42,7 @@ MAX_DEPTH = 12
 # Representation steps per call: bounds the work (and the hash input) however
 # names are reassigned; beyond it, source text stands in for values.
 MAX_WORK = 2000
-COMPOUND = tuple(
+COMPOUND: tuple = tuple(
     getattr(ast, n)
     for n in ("If", "For", "AsyncFor", "While", "Try", "TryStar", "With", "AsyncWith", "Match")
     if hasattr(ast, n)
@@ -66,6 +66,10 @@ class DetectedPrompt:
     marker_line: int | None = None
     stmt_line: int | None = None  # first line of the statement holding the call
     payload: dict | None = None  # structured prompt (what is hashed)
+    # The extraction couldn't follow everything the call sends (too complex, or
+    # the source was misread): the scanner hashes the whole file instead.
+    incomplete: bool = False
+    markable: bool = True  # a marker comment can safely go above it
     messages: list[dict[str, str]] = field(default_factory=list)
 
     @property
@@ -125,7 +129,14 @@ class PythonPromptParser:
         except (SyntaxError, ValueError):
             return self._regex_fallback(source)
         self._collect_imports(tree)
-        self._parents = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+        self._parents: dict[int, ast.AST] = {}
+        self._field: dict[int, str] = {}  # which field of its parent a node sits in
+        for n in ast.walk(tree):
+            for fname, value in ast.iter_fields(n):
+                for c in value if isinstance(value, list) else [value]:
+                    if isinstance(c, ast.AST):
+                        self._parents[id(c)] = n
+                        self._field[id(c)] = fname
         self._compound_cache: dict[int, frozenset] = {}
         module = _Scope(tree, None)
         self._scope_of: dict[int, _Scope] = {}
@@ -234,6 +245,7 @@ class PythonPromptParser:
             return
         payload: dict = {}
         self._budget = MAX_WORK
+        self._incomplete = False
         for kw in node.keywords:
             if kw.arg is None:
                 payload.setdefault("**", []).append(
@@ -262,24 +274,40 @@ class PythonPromptParser:
                 marker_line=marker["line"] if marker else None,
                 stmt_line=stmt_line,
                 payload=payload,
+                incomplete=self._incomplete,
             )
         )
 
     # -------------------------------------------------------- representation
 
-    def _compounds(self, node: ast.AST) -> frozenset:
-        """ids of the if/for/while/try/with/match statements around `node`, up to its scope."""
+    def _branch_path(self, node: ast.AST) -> tuple:
+        """Which branch of each if/loop/try/with/match `node` sits in, outermost first.
+
+        One step per enclosing compound statement: (statement id, field), where
+        field is body/orelse/handlers/finalbody/test/..., and except handlers
+        and match cases count as their own branches.
+        """
         key = id(node)
         if key not in self._compound_cache:
-            found, cur = [], self._parents.get(id(node))
-            while cur is not None and not isinstance(
-                cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Module)
-            ):
-                if isinstance(cur, COMPOUND):
-                    found.append(id(cur))
-                cur = self._parents.get(id(cur))
-            self._compound_cache[key] = frozenset(found)
+            path, cur = [], node
+            while True:
+                parent = self._parents.get(id(cur))
+                if parent is None or isinstance(
+                    parent,
+                    (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Module),
+                ):
+                    break
+                if isinstance(parent, COMPOUND + (ast.ExceptHandler, ast.match_case)):
+                    path.append((id(parent), self._field.get(id(cur), "")))
+                cur = parent
+            self._compound_cache[key] = tuple(reversed(path))
         return self._compound_cache[key]
+
+    def _always_before(self, assignment: ast.AST, reader: ast.AST) -> bool:
+        """The assignment runs on every path to the read: it is in the same branch
+        of every compound statement around it as the read is."""
+        a, r = self._branch_path(assignment), self._branch_path(reader)
+        return len(a) <= len(r) and r[: len(a)] == a
 
     def _candidates(self, name: str, scope: _Scope, ref: tuple) -> list:
         """The values `name` may hold where it is read, as [(value, scope, ref)].
@@ -300,12 +328,13 @@ class PythonPromptParser:
             binds = current.assigns.get(name)
             if binds:
                 if not innermost:
+                    self._budget -= len(binds)
                     return [(value, current, (where, node)) for where, value, node in binds]
                 chosen = []
-                reader = self._compounds(anchor)
                 for where, value, node in reversed([b for b in binds if b[0] < at]):
                     chosen.append((value, current, (where, node)))
-                    if self._compounds(node) <= reader:
+                    self._budget -= 1
+                    if self._always_before(node, anchor):
                         break  # always runs before the read: earlier ones can't reach it
                 return list(reversed(chosen))
             at = current.start
@@ -318,7 +347,8 @@ class PythonPromptParser:
             return {"expr": "?"}
         self._budget -= 1
         if depth > MAX_DEPTH or self._budget <= 0:
-            return {"expr": ast.unparse(node)[:2000]}
+            self._incomplete = True
+            return {"expr": "?"}
 
         def r(n):
             return self._repr(n, scope, line, depth + 1)
@@ -363,9 +393,13 @@ class PythonPromptParser:
                 else self._repr(v, where, at, depth + 1)
                 for v, where, at in self._candidates(node.id, scope, line)
             ]
-            if not values:
+            unique: list = []
+            for v in values:
+                if v not in unique:
+                    unique.append(v)
+            if not unique:
                 return {"ref": node.id}
-            return values[0] if len(values) == 1 else {"one_of": values}
+            return unique[0] if len(unique) == 1 else {"one_of": unique}
         if isinstance(node, ast.Call):
             out: dict = {"call": ast.unparse(node.func)}
             if isinstance(node.func, ast.Attribute):
@@ -440,6 +474,8 @@ class PythonPromptParser:
                         linked_prompt=None,
                         version_info=None,
                         stmt_line=i,
+                        incomplete=True,  # the file doesn't parse: hash all of it
+                        markable=False,
                     )
                 )
         return found

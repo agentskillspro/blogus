@@ -130,9 +130,10 @@ def test_js_system_prompt_counts():
     assert code_hash(src, JSPromptParser) != code_hash(src.replace("OLD", "NEW"), JSPromptParser)
 
 
-def test_js_ignores_calls_in_comments_and_strings():
-    src = '// client.messages.create({})\nconst doc = "openai.chat.completions.create(";\n'
-    assert JSPromptParser().parse_string(src) == []
+def test_js_calls_in_comments_are_ignored_and_in_strings_are_uncertain():
+    assert JSPromptParser().parse_string("// client.messages.create({})\n") == []
+    [d] = JSPromptParser().parse_string('const doc = "openai.chat.completions.create(";\n')
+    assert d.incomplete and not d.markable  # hashed as a whole file, never marked
 
 
 def test_js_whitespace_and_comments_do_not_change_the_hash():
@@ -663,3 +664,100 @@ def test_push_allows_moved_code(git_project):
 def test_fix_hint_keeps_path(project):
     doc = json.loads(blogus(project, "fix", "--path", str(project), "--json").stdout)
     assert all("--path" in step for step in doc["next"])
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'const SYSTEM = "OLD";\nconst opts = { messages: [{ role: "system", content: SYSTEM }] };\nclient.chat.completions.create(opts);\n',
+        'const SYSTEM = "OLD";\nconst prompt = SYSTEM;\nclient.messages.create({system: prompt});\n',
+        'const prompt = "prefix" + "OLD";\nclient.messages.create({system: prompt});\n',
+        'const prompt = "prefix" +\n  "OLD";\nclient.messages.create({system: prompt});\n',
+        'const tone = "OLD";\nconst prompt = `Be ${tone}.`;\nclient.messages.create({system: prompt});\n',
+    ],
+    ids=["object-uses-constant", "alias", "concat", "multiline-concat", "template-uses-constant"],
+)
+def test_js_same_file_dependencies_are_followed(src):
+    before = code_hash(src, JSPromptParser)
+    assert len(before) == 1 and before != code_hash(src.replace("OLD", "NEW"), JSPromptParser)
+
+
+# ----------------------------------------------------- round 4 of the review
+
+
+def test_sibling_branch_assignment_does_not_hide_the_value_read():
+    src = (
+        'import openai\nc = openai.OpenAI()\ns = "OLD"\nif ready:\n    s = "OTHER"\n'
+        "else:\n    c.responses.create(input=s)\n"
+    )
+    assert code_hash(src) != code_hash(src.replace("OLD", "NEW"))
+    tried = (
+        'import openai\nc = openai.OpenAI()\ns = "OLD"\ntry:\n    s = load()\n'
+        "except Exception:\n    c.responses.create(input=s)\n"
+    )
+    assert code_hash(tried) != code_hash(tried.replace("OLD", "NEW"))
+
+
+def test_extraction_limit_falls_back_to_the_whole_file(tmp_path):
+    many = ", ".join('{"role": "user", "content": "x"}' for _ in range(3000))
+    (tmp_path / "a.py").write_text(
+        f'import openai\ns = "OLD"\nopenai.responses.create(input=[{many}, {{"role": "user", "content": s}}])\n'
+    )
+    before = scan(tmp_path, ("code",))
+    assert any(p.code == "code.whole-file" for p in before.problems)
+    (tmp_path / "a.py").write_text((tmp_path / "a.py").read_text().replace("OLD", "NEW"))
+    after = scan(tmp_path, ("code",))
+    assert before.artifacts[0].sha256 != after.artifacts[0].sha256
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'if (ready) /"/.test(value); client.messages.create({system: "OLD"});\n',
+        'if (ready) /`/.test(value);\nclient.messages.create({system: ")) OLD", messages: []});\n',
+    ],
+    ids=["quote-in-regex", "paren-in-prompt-after-misread"],
+)
+def test_js_misreads_fall_back_to_the_whole_file(tmp_path, src):
+    (tmp_path / "a.js").write_text(src)
+    before = scan(tmp_path, ("code",))
+    assert before.artifacts
+    (tmp_path / "a.js").write_text(src.replace("OLD", "NEW"))
+    assert scan(tmp_path, ("code",)).artifacts[0].sha256 != before.artifacts[0].sha256
+
+
+def test_js_array_and_string_values_differ():
+    array = 'const input = [{role: "user", content: "Hello"}];\nclient.responses.create({input});\n'
+    string = (
+        'const input = \'[{role: "user", content: "Hello"}]\';\nclient.responses.create({input});\n'
+    )
+    assert code_hash(array, JSPromptParser) != code_hash(string, JSPromptParser)
+
+
+def test_js_object_after_comment_and_nested_constant():
+    for src in (
+        'const opts = /* c */ {system: "OLD"};\nclient.messages.create(opts);\n',
+        'const S = "OLD";\nconst opts = {system: S};\nclient.messages.create(opts);\n',
+    ):
+        assert code_hash(src, JSPromptParser) != code_hash(
+            src.replace("OLD", "NEW"), JSPromptParser
+        )
+
+
+def test_fix_never_writes_into_template_text(tmp_path):
+    src = 'const doc = `\nclient.messages.create({system: "example"});\n`;\n'
+    (tmp_path / "a.js").write_text(src)
+    assert blogus(tmp_path, "fix", "--yes").exit_code == 0
+    assert (tmp_path / "a.js").read_text() == src
+
+
+def test_unknown_candidates_are_bounded(tmp_path):
+    src = (
+        "import openai\n"
+        + "s, = values\n" * 500
+        + "def f():\n    openai.responses.create(input=["
+        + ", ".join(["s"] * 500)
+        + "])\n"
+    )
+    [call] = PythonPromptParser().parse_string(src)
+    assert len(call.hash_input) < 100_000

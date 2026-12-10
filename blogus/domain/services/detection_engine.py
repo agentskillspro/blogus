@@ -24,6 +24,11 @@ from blogus.infrastructure.parsers.instruction_files import (
 from blogus.infrastructure.parsers.js_parser import JSPromptParser
 from blogus.infrastructure.parsers.python_parser import PythonPromptParser
 
+# Version of how LLM calls become hash input (tests/vectors/code_hash.json).
+# Bump it, and say so in CHANGELOG.md, whenever a code hash can change; the
+# lock's generator records it ("blogus/0.4.0 code/1").
+CODE_EXTRACTION = 1
+
 PY_EXT = (".py",)
 JS_EXT = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
 MAX_SOURCE_BYTES = 2_000_000
@@ -252,6 +257,19 @@ def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
                 "typescript" if rel.endswith((".ts", ".tsx", ".mts", ".cts")) else "javascript"
             )
 
+        incomplete = any(
+            getattr(d, "incomplete", False) for d in detections if d.detection_type != "marker"
+        )
+        file_hash = hashing.hash_bytes(path.read_bytes()) if incomplete else None
+        if incomplete:
+            result.problems.append(
+                ScanProblem(
+                    rel,
+                    "blogus can't follow everything the LLM calls here send, so it hashes the whole file: "
+                    "any edit to it counts as a prompt change. A .prompt file gives exact coverage.",
+                    code="code.whole-file",
+                )
+            )
         taken: set[str] = set()
         for d in detections:
             if d.detection_type == "marker":
@@ -283,7 +301,7 @@ def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
                     kind="code",
                     path=rel,
                     name=marker.name if marker else None,
-                    sha256=hashing.hash_text(d.hash_input),
+                    sha256=file_hash or hashing.hash_text(d.hash_input),
                     api=d.api_type,
                     symbol=d.function_name,
                     language=language,
@@ -291,7 +309,11 @@ def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
                     end_line=d.end_line,
                     marker=marker,
                     text=d.prompt_text,
-                    meta={"stmt_line": d.stmt_line or d.line_number},
+                    meta={
+                        "stmt_line": d.stmt_line or d.line_number,
+                        "markable": getattr(d, "markable", True),
+                        **({"whole_file": True} if file_hash else {}),
+                    },
                 )
             )
 

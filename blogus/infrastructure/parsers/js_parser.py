@@ -82,6 +82,8 @@ class JSDetectedPrompt:
     marker_line: int | None = None
     stmt_line: int | None = None
     payload: dict | None = None
+    incomplete: bool = False  # extraction can't be trusted: the scanner hashes the whole file
+    markable: bool = True
     messages: list[dict[str, str]] = field(default_factory=list)
 
     @property
@@ -232,8 +234,12 @@ class JSPromptParser:
         for m in re.finditer("\n", source):
             self._line_starts.append(m.end())
         self._used_markers: set[int] = set()
+        self.uncertain = False
         self._consts = self._string_constants()
         self._scan_calls()
+        if self.uncertain:  # one misread makes the whole file's extraction suspect
+            for d in self.detected_prompts:
+                d.incomplete = True
         self._scan_markers()
         self.detected_prompts.sort(key=lambda d: (d.line_number, d.detection_type))
         return self.detected_prompts
@@ -270,27 +276,84 @@ class JSPromptParser:
             end += 1
         return self._source[pos + 1 : end - 1]
 
-    def _value_at(self, pos: int) -> str | None:
-        """A string literal's text, or an object/array literal's normalized source."""
-        text = self._string_literal_at(pos)
-        if text is not None:
-            return text
-        while pos < len(self._source) and self._source[pos] in " \t\r\n":
-            pos += 1
-        if pos < len(self._source) and self._source[pos] in "{[" and self._kinds[pos] == "c":
-            return self._normalized(pos, self._call_end(pos))
-        return None
+    def _expr_end(self, pos: int) -> int:
+        """End of the expression starting at pos: the ; , or line break that ends it."""
+        depth, i, n = 0, pos, len(self._source)
+        while i < n:
+            ch, kind = self._source[i], self._kinds[i]
+            if kind == "c":
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    if depth == 0:
+                        return i
+                    depth -= 1
+                elif depth == 0 and ch in ";,":
+                    return i
+                elif depth == 0 and ch == "\n":
+                    before = self._code_text(self._line_of(i)).rstrip()
+                    rest = self._source[i + 1 : i + 200].lstrip()
+                    if not before.endswith(CONTINUATION) and not rest.startswith(
+                        (".", "?", ":", "+", "&&", "||")
+                    ):
+                        return i
+            i += 1
+        return n
 
-    def _string_constants(self) -> dict[str, list[str]]:
+    def _value_at(self, pos: int) -> tuple[str | dict, set[str]] | None:
+        """(value, names it uses) for the expression assigned at pos.
+
+        A lone string or template literal is kept as its text; anything else
+        (concatenations, objects, other names) as its normalized source, so any
+        edit to it changes the value.
+        """
+        while pos < len(self._source) and (
+            self._source[pos] in " \t\r\n" or self._kinds[pos] == "m"
+        ):
+            pos += 1
+        end = self._expr_end(pos)
+        if end <= pos:
+            return None
+        text = self._string_literal_at(pos)
+        if pos in self._templates:
+            literal_end = self._templates[pos]
+        else:
+            literal_end = pos
+            while literal_end < end and self._kinds[literal_end] == "q":
+                literal_end += 1
+        if text is not None and not self._source[literal_end:end].strip():
+            names = set(IDENT.findall(" ".join(re.findall(r"\$\{([^}]*)\}", text))))
+            return text, names
+        # Tagged, so an expression never hashes like a string with the same text.
+        return {"expr": self._normalized(pos, end)}, set(IDENT.findall(self._code_only(pos, end)))
+
+    def _string_constants(self) -> dict[str, list]:
         """Every value assigned to each name in the file (all of them: any may be the one used)."""
-        found: dict[str, list[str]] = {}
+        found: dict[str, list] = {}
+        self._uses: dict[str, set[str]] = {}
         for m in CONST_ASSIGN.finditer(self._source):
             if not self._is_code(m.start()):
                 continue
             value = self._value_at(m.end())
             if value is not None:
-                found.setdefault(m.group(1), []).append(value)
+                found.setdefault(m.group(1), []).append(value[0])
+                self._uses.setdefault(m.group(1), set()).update(value[1] - {m.group(1)})
         return found
+
+    def _refs(self, names: set[str]) -> dict:
+        """Values of `names` and, transitively, of the names those values use."""
+        refs: dict = {}
+        todo = sorted(n for n in names if n in self._consts)
+        while todo and len(refs) < 200:
+            name = todo.pop()
+            if name in refs:
+                continue
+            values = self._consts[name]
+            refs[name] = values[0] if len(values) == 1 else values
+            todo.extend(
+                sorted(n for n in self._uses.get(name, ()) if n in self._consts and n not in refs)
+            )
+        return dict(sorted(refs.items()))
 
     def _normalized(self, start: int, end: int) -> str:
         """Source between start and end with comments dropped and code whitespace collapsed."""
@@ -357,20 +420,20 @@ class JSPromptParser:
         claimed: list[tuple[int, int]] = []
         for pattern, api in LLM_CALL_PATTERNS:
             for m in re.finditer(pattern, self._source):
-                # Skip calls in comments and quoted strings only. Template and
-                # regex spans come from heuristics; a misread one must never
-                # hide a real call.
-                if self._kinds[m.start()] in "mq" or any(s <= m.start() < e for s, e in claimed):
+                if self._kinds[m.start()] == "m" or any(s <= m.start() < e for s, e in claimed):
                     continue
+                # Call-like text the lexer put inside a string, template or
+                # regex is either literal text or a sign the lexer misread the
+                # file. Either way the extraction can't be trusted: report it,
+                # never put a marker in it, and let the scanner hash the file.
+                in_code = self._kinds[m.start()] == "c"
+                if not in_code:
+                    self.uncertain = True
                 open_pos = self._source.index("(", m.start())
                 end = self._call_end(open_pos)
                 claimed.append((m.start(), end))
                 args = self._normalized(open_pos, end)
-                refs = {}
-                for ident in sorted(set(IDENT.findall(self._code_only(open_pos, end)))):
-                    if ident in self._consts:
-                        values = self._consts[ident]
-                        refs[ident] = values[0] if len(values) == 1 else values
+                refs = self._refs(set(IDENT.findall(self._code_only(open_pos, end))))
                 payload = {"call": args}
                 if refs:
                     payload["refs"] = refs
@@ -400,6 +463,8 @@ class JSPromptParser:
                         stmt_line=stmt_line,
                         payload=payload,
                         messages=messages,
+                        incomplete=not in_code or end >= len(self._source),
+                        markable=in_code,
                     )
                 )
 

@@ -26,7 +26,7 @@ from blogus.shared.logging import setup_logging
 @click.version_option(__version__, prog_name="blogus")
 @click.pass_context
 def cli(ctx: click.Context, as_json: bool, no_input: bool, verbose: int):
-    """blogus: know when a prompt or agent skill your product depends on changes.
+    """blogus: catch prompt and agent-skill changes in CI.
 
     It finds every prompt a repo ships (.prompt files, SKILL.md skills,
     CLAUDE.md/AGENTS.md and LLM calls in code), locks their hashes in
@@ -231,12 +231,12 @@ def read_vars(pairs, vars_json) -> dict:
         except json.JSONDecodeError as e:
             raise InvalidInput(
                 f"--vars-json is not valid JSON: {e}",
-                next=["blogus render <name> --var NAME=VALUE"],
+                next=["use --var NAME=VALUE instead of --vars-json"],
             ) from e
         if not isinstance(loaded, dict):
             raise InvalidInput(
                 '--vars-json must be a JSON object like {"text": "..."}',
-                next=["blogus render <name> --var NAME=VALUE"],
+                next=["use --var NAME=VALUE instead of --vars-json"],
             )
         values = {**{k: str(v) for k, v in loaded.items()}, **values}
     return values

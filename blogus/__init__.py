@@ -1,4 +1,4 @@
-"""blogus: know when a prompt or agent skill your product depends on changes."""
+"""blogus: catch prompt and agent-skill changes in CI."""
 
 __version__ = "0.4.0"
 

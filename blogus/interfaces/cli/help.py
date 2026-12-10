@@ -35,15 +35,16 @@ Run with a model (sends the prompt to a provider; needs blogus[llm]):
   test       Generate test cases for a prompt with a judge model
 
 AgentSkillsPro (optional account):
-  push       Upload prompts.lock history (hashes and paths, never prompt text)
+  push       Upload prompts.lock history (hashes and metadata, never prompt text)
   login      Sign in
   logout     Forget the saved token
   whoami     Show who you are signed in as
 """
 
 EPILOG = f"""\
-Every command takes --json (one JSON document on stdout) and exits 0 ok,
-1 findings, 2 error. Run `blogus` with no arguments for a status summary.
+Commands take --json (one JSON result on stdout) and exit 0 ok, 1 findings,
+2 error. Run `blogus` with no arguments for a status summary.
+In GitHub Actions use the official action:  - uses: agentskillspro/blogus@v0
 
 Docs: {DOCS}"""
 

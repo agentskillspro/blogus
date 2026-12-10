@@ -1,6 +1,6 @@
 """Optional AgentSkillsPro account: sign in, and keep lock history in the cloud.
 
-`push` uploads prompts.lock (hashes and paths, never prompt text) with the
+`push` uploads prompts.lock (hashes, paths, names, line numbers; never prompt text) with the
 repository it came from, so you can see when each prompt or skill changed
 across branches and repos, and `verify --against cloud` can check a checkout
 against what was last pushed.
@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 
 from blogus import __version__
-from blogus.application.operations import verify
+from blogus.application.operations import _load_lock, verify
 from blogus.application.result import Finding, Result
 from blogus.config import BLOGUS_DIR, LOCK_FILE, Config
 from blogus.domain.services import hashing, lockfile
@@ -175,7 +175,7 @@ def _repo_facts(cfg: Config) -> dict:
 
 def push(cfg: Config, dry_run: bool = False) -> Result:
     checked = verify(cfg)
-    lk = lockfile.load(cfg.lock_path)
+    lk = _load_lock(cfg)
     if lk.is_legacy:
         raise InvalidInput(
             "prompts.lock is version 1; push needs version 2",
@@ -219,7 +219,7 @@ def push(cfg: Config, dry_run: bool = False) -> Result:
         "entries": len(lk.entries),
         "lock_sha256": payload["lock_sha256"],
         "repo": payload["repo"],
-        "uploads": "hashes and paths from prompts.lock; no prompt text",
+        "uploads": "paths, hashes, names and line numbers from prompts.lock, plus remote, branch and commit; no prompt text",
     }
     if dry_run:
         return Result("push", {"dry_run": True, **summary}, [], [cfg.cmd("push")])
@@ -254,7 +254,7 @@ def verify_cloud(cfg: Config) -> Result:
             ),
         )
         return local
-    lk = lockfile.load(cfg.lock_path)
+    lk = _load_lock(cfg)
     facts = _repo_facts(cfg)
     with _client() as client:
         client.require(CAPABILITY)

@@ -3,7 +3,7 @@
     "AGENTS.md": {
       "kind": "agent-instructions",
       "path": "AGENTS.md",
-      "sha256": "d1b36c4a2c0324f134dc620cfb79fc8f1c47ab60abe09a23681d3a3552369f41",
+      "sha256": "9d3938d65e764697714dc16ebc83f3191f59e4986acc5a5d1026ea1447aa3742",
       "tool": "generic"
     },
     "blogus/infrastructure/llm/runner.py#chat": {
@@ -45,7 +45,7 @@
       "sha256": "4f785e1657c8af89110e57f00eadf1d5344f7019cb0c0d484d14e8cbd5676d4a"
     }
   },
-  "generator": "blogus/0.4.0",
+  "generator": "blogus/0.4.0 code/1",
   "hash": "sha256",
   "version": 2
 }

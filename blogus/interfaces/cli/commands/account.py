@@ -83,7 +83,7 @@ def _render_push(r, out: Out) -> None:
 def push_cmd(dry_run=False, path=None, out=None):
     """Upload prompts.lock to AgentSkillsPro to keep lock history across repos and branches.
 
-    Sends the lock (hashes and paths, never prompt text), the repo's origin
+    Sends the lock (paths, hashes, names, line numbers; never prompt text), the repo's origin
     URL without credentials, branch and commit. Refuses if the lock does not
     match the project.
     """

@@ -1,7 +1,7 @@
 [project]
 name = "blogus"
 dynamic = ["version"]
-description = "Know when a prompt or agent skill your product depends on changes. Lock prompts, SKILL.md and AGENTS.md by hash and fail CI on unreviewed edits."
+description = "Catch prompt and agent-skill changes in CI: lock .prompt files, SKILL.md skills, AGENTS.md and LLM calls by hash, and fail the check when one differs."
 authors = [{name = "Dipankar Sarkar", email = "me@dipankar.name"}]
 readme = "README.md"
 license = "MIT"

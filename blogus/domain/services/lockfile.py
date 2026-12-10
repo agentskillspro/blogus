@@ -6,7 +6,7 @@ Version 2 (written by blogus 0.4+):
       "entries": {
         "<id>": {"kind": "...", "path": "...", "sha256": "...", ...}
       },
-      "generator": "blogus/0.4.0",
+      "generator": "blogus/0.4.0 code/1",
       "hash": "sha256",
       "version": 2
     }
@@ -26,7 +26,7 @@ from pathlib import Path
 
 from blogus import __version__
 from blogus.domain.services import hashing
-from blogus.domain.services.detection_engine import Artifact, ScanResult
+from blogus.domain.services.detection_engine import CODE_EXTRACTION, Artifact, ScanResult
 from blogus.shared.exceptions import LockInvalid, LockMissing
 
 LOCK_VERSION = 2
@@ -48,7 +48,7 @@ class Lock:
 def build(artifacts: list[Artifact]) -> dict:
     return {
         "entries": {a.id: a.lock_entry() for a in sorted(artifacts, key=lambda a: a.id)},
-        "generator": f"blogus/{__version__}",
+        "generator": f"blogus/{__version__} code/{CODE_EXTRACTION}",
         "hash": "sha256",
         "version": LOCK_VERSION,
     }

@@ -46,7 +46,7 @@ def test_help_lists_every_command_in_a_group():
 def test_help_links_docs_and_states_the_contract():
     out = CliRunner().invoke(cli, ["--help"]).output
     assert DOCS in out
-    assert "--json" in out and "exits 0 ok" in out
+    assert "--json" in out and "exit 0 ok" in out
 
 
 def test_version():

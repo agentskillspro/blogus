@@ -287,12 +287,15 @@ def check(cfg: Config, strict: bool = False) -> Result:
         "prompt.parse": lambda p: f"fix the front matter in {p.path}",
         "scan.unsupported-name": lambda p: "rename the file",
         "marker.duplicate": lambda p: cfg.cmd("fix", "--dry-run"),
+        "code.whole-file": lambda p: (
+            "move the prompt into a .prompt file and load it with blogus.load_prompt"
+        ),
     }
     for p in result.problems:
         findings.append(
             Finding(
                 p.code,
-                "warning" if p.code == "marker.duplicate" else "error",
+                "warning" if p.code in ("marker.duplicate", "code.whole-file") else "error",
                 p.message,
                 path=p.path,
                 line=p.line,
@@ -467,8 +470,19 @@ def lock(cfg: Config, mode: str = "write") -> Result:
 # --------------------------------------------------------------------- verify
 
 
+def _load_lock(cfg: Config):
+    """Load the lock; errors point at commands for this project (--path kept)."""
+    try:
+        return lockfile.load(cfg.lock_path)
+    except BlogusError as e:
+        e.next = [
+            cfg.cmd(*step.split()[1:]) if step.startswith("blogus ") else step for step in e.next
+        ]
+        raise
+
+
 def verify(cfg: Config) -> Result:
-    lk = lockfile.load(cfg.lock_path)
+    lk = _load_lock(cfg)
     result = _scan(cfg)
     changes = lockfile.compare(lk, result, cfg.kinds)
     # A file blogus can't represent would silently fall out of the lock.
@@ -561,7 +575,7 @@ def diff(cfg: Config, ref: str | None = None) -> Result:
             next=[cfg.cmd("verify")],
             code="not_a_git_repo",
         )
-    lockfile.load(cfg.lock_path)  # a missing or broken lock is the first thing to fix
+    _load_lock(cfg)  # a missing or broken lock is the first thing to fix
     base = lock_commit(cfg)
     base_note = None
     if base is None:
@@ -673,6 +687,8 @@ def fix(cfg: Config, apply: bool) -> Result:
                     }
                 )
             continue
+        if not a.meta.get("markable", True):
+            continue  # call-like text in a string or regex: a comment there would change it
         name = _marker_name(a, taken)
         plan.append(
             {

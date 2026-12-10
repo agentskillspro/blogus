@@ -20,8 +20,8 @@ question: did any prompt this repo ships change without review?
   arguments as structured data (Python, names resolved conservatively) or its
   whole normalized argument list (JS/TS). `tests/vectors/code_hash.json` pins
   the format; a future change to it will be called out here and needs a
-  `blogus lock` after review. The lock's `generator` records which blogus
-  wrote it.
+  `blogus lock` after review. The lock's `generator` records the blogus
+  version and the code-extraction version (`blogus/0.4.0 code/1`).
 - `--json` on every command: one envelope on stdout with stable finding codes
   and a `next` list (`--help` stays plain text; `mcp` speaks JSON-RPC). Exit
   codes: 0 ok, 1 error findings, 2 error, 130 interrupted.
@@ -56,9 +56,11 @@ question: did any prompt this repo ships change without review?
 - Logs go to stderr. Python 3.11+.
 - Code detection matches real SDK call shapes only: no more false positives
   from `objects.create(...)` or any function named `completion`; each JS call
-  is reported once, and call-like text in comments and strings is ignored. A
-  call's hash covers every prompt-bearing argument as structured data, with
-  constants resolved by scope.
+  is reported once and call-like text in comments is ignored. A call's hash
+  covers its prompt-bearing arguments as structured data, with names
+  resolved conservatively. Where extraction can't be trusted (a file that
+  doesn't parse, call-like text inside strings, extreme sizes) the whole file
+  is hashed instead (`code.whole-file`).
 
 ### Removed
 

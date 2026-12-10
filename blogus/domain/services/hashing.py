@@ -19,6 +19,16 @@ segments; files whose names break these rules are never part of a skill (blogus
 reports them), so the line encoding is unambiguous. Paths are written as is:
 this is not `sha256sum`'s escaped output format.
 
+Skill membership (which files a skill's tree hash covers): every file blogus
+lists under the directory holding SKILL.md, at any depth, nested skills
+included. In a git work tree that is `git ls-files --cached --others
+--exclude-standard`; elsewhere a directory walk. Never included: anything under
+.git, node_modules, .venv, venv, __pycache__, .tox, .nox, .mypy_cache,
+.ruff_cache, .pytest_cache, site-packages, dist, build, .next, coverage or
+.blogus; .DS_Store, Thumbs.db and *.pyc files; paths matched by scan.exclude.
+Symbolic links are read as the file they point to. A member whose path breaks
+the rules above makes `lock` refuse and `verify` fail.
+
 Lock JSON is serialized with sorted keys, two-space indent, "," between items
 and ": " after keys (no trailing spaces), non-ASCII as UTF-8 (control
 characters as \\uXXXX, lowercase hex), and a trailing newline. Locks hold only
