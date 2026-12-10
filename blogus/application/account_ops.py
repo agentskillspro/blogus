@@ -14,6 +14,7 @@ from blogus.application.operations import verify
 from blogus.application.result import Finding, Result
 from blogus.config import BLOGUS_DIR, LOCK_FILE, Config
 from blogus.domain.services import hashing, lockfile
+from blogus.domain.services.detection_engine import scan
 from blogus.infrastructure.asp import config as asp
 from blogus.infrastructure.git.repo import GitRepo
 from blogus.shared.exceptions import ApiError, InvalidInput, NeedsConfirmation, NotSignedIn
@@ -189,13 +190,24 @@ def push(cfg: Config, dry_run: bool = False) -> Result:
                 "push.refused",
                 "error",
                 "prompts.lock does not match the project; not pushing a lock that is wrong",
-                next="blogus lock",
+                next=cfg.cmd("lock"),
             ),
         )
         return checked
+    # Upload what blogus derives from the files, never the editable lock text:
+    # if the committed lock's entries differ from that, refuse.
+    fresh = lockfile.build(scan(cfg.root, cfg.kinds, cfg.exclude).artifacts)
+    if fresh["entries"] != lk.entries:
+        finding = Finding(
+            "push.refused",
+            "error",
+            "prompts.lock has entries blogus didn't write (edited by hand, or by another blogus version)",
+            next=cfg.cmd("lock"),
+        )
+        return Result("push", {}, [finding], [cfg.cmd("lock")])
     payload = {
-        "lock": lk.raw,
-        "lock_sha256": hashing.json_sha256(lk.raw),
+        "lock": fresh,
+        "lock_sha256": hashing.json_sha256(fresh),
         "repo": _repo_facts(cfg),
         "client": f"blogus/{__version__}",
     }

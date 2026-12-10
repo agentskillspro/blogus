@@ -37,9 +37,11 @@ from blogus.domain.services.prompt_parser import (
     PromptParser,
     PromptVariable,
 )
+from blogus.infrastructure.fs.walk import discovery_mode
 from blogus.infrastructure.git.repo import GitRepo
 from blogus.shared.exceptions import (
     AlreadyExists,
+    BlogusError,
     InvalidInput,
     NotFound,
 )
@@ -83,6 +85,7 @@ def status(cfg: Config) -> Result:
     data: dict = {
         "root": str(cfg.root),
         "initialized": cfg.initialized,
+        "discovery": discovery_mode(cfg.root),
         "artifacts": result.counts(),
         "lock": {"path": f"{BLOGUS_DIR}/{LOCK_FILE}", "exists": cfg.lock_path.is_file()},
         "drift": None,
@@ -116,13 +119,12 @@ def status(cfg: Config) -> Result:
 def scan_op(cfg: Config, kinds: tuple[str, ...] | None = None) -> Result:
     result = _scan(cfg, kinds)
     findings = [
-        Finding(
-            "scan.unreadable", "warning", p.message, path=p.path, line=p.line, next=cfg.cmd("check")
-        )
+        Finding(p.code, "warning", p.message, path=p.path, line=p.line, next=cfg.cmd("check"))
         for p in result.problems
     ]
     data = {
         "root": str(cfg.root),
+        "discovery": discovery_mode(cfg.root),
         "counts": result.counts(),
         "artifacts": [a.to_dict() for a in result.artifacts],
         "markers": [
@@ -280,15 +282,21 @@ def check(cfg: Config, strict: bool = False) -> Result:
     parser = PromptParser()
     findings: list[Finding] = []
 
+    hints = {
+        "prompt.parse": lambda p: f"fix the front matter in {p.path}",
+        "scan.unsupported-name": lambda p: "rename the file",
+        "marker.duplicate": lambda p: cfg.cmd("fix", "--dry-run"),
+    }
     for p in result.problems:
         findings.append(
             Finding(
-                "prompt.parse",
-                "error",
+                p.code,
+                "warning" if p.code == "marker.duplicate" else "error",
                 p.message,
                 path=p.path,
-                kind="prompt-file",
-                next=f"fix the front matter in {p.path}",
+                line=p.line,
+                kind="prompt-file" if p.code == "prompt.parse" else None,
+                next=hints.get(p.code, lambda p: None)(p),
             )
         )
     for a in result.by_kind("prompt-file"):
@@ -399,6 +407,11 @@ def lock(cfg: Config, mode: str = "write") -> Result:
     """mode: write | dry-run | check (exit 1 if the lock would change)."""
     result = _scan(cfg, cfg.kinds)
     new = lockfile.build(result.artifacts)
+    problem = lockfile.validate(new)
+    if problem:  # never write a lock blogus itself would refuse to read
+        raise BlogusError(
+            f"cannot write a valid lock: {problem}", next=[cfg.cmd("check")], code="lock_unwritable"
+        )
     old: dict = {}
     if cfg.lock_path.is_file():
         try:
@@ -449,7 +462,12 @@ def verify(cfg: Config) -> Result:
     lk = lockfile.load(cfg.lock_path)
     result = _scan(cfg)
     changes = lockfile.compare(lk, result, cfg.kinds)
-    findings: list[Finding] = []
+    # A file blogus can't represent would silently fall out of the lock.
+    findings: list[Finding] = [
+        Finding(p.code, "error", p.message, path=p.path, next="rename the file")
+        for p in result.problems
+        if p.code == "scan.unsupported-name"
+    ]
     for c in changes:
         if c.status == "changed":
             detail = ""
@@ -575,9 +593,9 @@ def diff(cfg: Config, ref: str | None = None) -> Result:
                     ["diff", "--no-color", "--no-ext-diff", base, "--", *paths], check=False
                 )
             untracked = repo._run(
-                ["ls-files", "--others", "--exclude-standard", "--", *paths], check=False
+                ["ls-files", "-z", "--others", "--exclude-standard", "--", *paths], check=False
             )
-            for new_file in [p for p in untracked.splitlines() if p]:
+            for new_file in [p for p in untracked.split("\0") if p]:
                 # New files have no history: show their whole content as added.
                 patch += repo._run(
                     [
@@ -595,7 +613,7 @@ def diff(cfg: Config, ref: str | None = None) -> Result:
             pass
         item = c.to_dict()
         item["patch"] = patch
-        new_files = [p for p in untracked.splitlines() if p]
+        new_files = [p for p in untracked.split("\0") if p]
         if new_files:
             item["untracked_files"] = new_files
         items.append(item)

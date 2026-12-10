@@ -466,3 +466,112 @@ def test_hints_repeat_explicit_path(project):
 def test_render_keeps_backslashes(project):
     r = blogus(project, "render", "summarize", "--var", r"text=C:\new\1", "--json")
     assert r"C:\new\1" in json.loads(r.stdout)["data"]["text"]
+
+
+# ----------------------------------------------------- round 2 of the review
+
+
+def test_push_uploads_metadata_derived_from_files_only(git_project, monkeypatch):
+    git(git_project, "remote", "add", "origin", "https://github.com/acme/app.git")
+    blogus(git_project, "lock")
+    path = git_project / ".blogus/prompts.lock"
+    data = json.loads(path.read_text())
+    data["generator"] = "PRIVATE PROMPT CANARY"
+    data["entries"]["AGENTS.md"]["name"] = "PRIVATE PROMPT CANARY"
+    path.write_text(json.dumps(data))
+    r = account_ops.push(ops.project(git_project), dry_run=True)
+    assert r.exit_code == 1 and r.findings[0].code == "push.refused"
+
+
+def test_same_line_and_closure_bindings_are_hashed():
+    same_line = 'import openai\nc = openai.OpenAI()\ns = "OLD"; c.responses.create(input=s)\n'
+    closure = (
+        "import openai\nc = openai.OpenAI()\ndef outer():\n    def inner():\n"
+        "        return c.responses.create(input=s)\n    s = 'OLD'\n    return inner()\n"
+    )
+    for src in (same_line, closure):
+        assert code_hash(src) != code_hash(src.replace("OLD", "NEW"))
+
+
+def test_changing_an_entry_kind_does_not_hide_drift(project):
+    (project / ".blogus").mkdir()
+    (project / ".blogus/config.yaml").write_text("lock:\n  kinds: [agent-instructions]\n")
+    blogus(project, "lock")
+    path = project / ".blogus/prompts.lock"
+    data = json.loads(path.read_text())
+    data["entries"]["AGENTS.md"]["kind"] = "code"
+    path.write_text(json.dumps(data))
+    (project / "AGENTS.md").write_text("edited\n")
+    assert blogus(project, "verify").exit_code == 1
+
+
+def test_js_regex_literal_and_template_constants():
+    regex = 'const re = /`/;\nclient.messages.create({system: "OLD", messages: []});\n'
+    template = "const SYSTEM_PROMPT = `hello ${name} OLD`;\nclient.messages.create({system: SYSTEM_PROMPT});\n"
+    for src in (regex, template):
+        before = code_hash(src, JSPromptParser)
+        assert before and before != code_hash(src.replace("OLD", "NEW"), JSPromptParser)
+    division = "const x = a / b / c;\nclient.messages.create({system: 'S'});\n"
+    assert len(code_hash(division, JSPromptParser)) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="newlines in file names are POSIX only")
+def test_unsupported_file_name_fails_verify(project):
+    blogus(project, "lock")
+    (project / ".claude/skills/review/extra\nrules.md").write_text("x")
+    r = blogus(project, "verify", "--json")
+    assert r.exit_code == 1
+    assert any(f["code"] == "scan.unsupported-name" for f in json.loads(r.stdout)["findings"])
+
+
+def test_abort_at_a_prompt_exits_130(project, monkeypatch):
+    import click
+
+    from blogus.interfaces.cli import main as cli_main
+
+    monkeypatch.setattr(cli_main, "interactive", lambda: True)
+    monkeypatch.setattr(
+        click, "confirm", lambda *a, **k: (_ for _ in ()).throw(click.exceptions.Abort())
+    )
+    r = blogus(project, "fix", "--json")
+    assert r.exit_code == 130
+    assert json.loads(r.stdout)["error"]["code"] == "interrupted"
+
+
+def test_no_input_refuses_stdin_dash(project):
+    r = blogus(
+        project,
+        "--no-input",
+        "render",
+        "summarize",
+        "--vars-json",
+        "-",
+        "--json",
+        input='{"text": "x"}',
+    )
+    assert r.exit_code == 2
+
+
+def test_discovery_mode_is_reported(project, git_project):
+    assert json.loads(blogus(project, "scan", "--json").stdout)["data"]["discovery"] in (
+        "git",
+        "filesystem",
+    )
+    assert json.loads(blogus(git_project, "scan", "--json").stdout)["data"]["discovery"] == "git"
+
+
+def test_diff_handles_non_ascii_new_files(git_project):
+    blogus(git_project, "lock")
+    git(git_project, "add", "-A")
+    git(git_project, "commit", "-qm", "lock")
+    (git_project / "prompts/café.prompt").write_text("---\nname: cafe\n---\nBonjour\n")
+    doc = json.loads(blogus(git_project, "diff", "--json").stdout)
+    [change] = doc["data"]["changes"]
+    assert "+Bonjour" in change["patch"]
+
+
+def test_non_string_prompt_name_is_a_parse_error_not_a_bad_lock(project):
+    (project / "prompts/bad.prompt").write_text("---\nname: [bad]\n---\nHi\n")
+    assert blogus(project, "check").exit_code == 1
+    assert blogus(project, "lock").exit_code == 0
+    assert blogus(project, "verify").exit_code == 0

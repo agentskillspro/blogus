@@ -38,7 +38,8 @@ def interactive() -> bool:
 class Out:
     def __init__(self, as_json: bool):
         self.json = as_json
-        self.color = not os.environ.get("NO_COLOR") and sys.stdout.isatty()
+        forced = os.environ.get("CLICOLOR_FORCE", "") not in ("", "0")
+        self.color = not os.environ.get("NO_COLOR") and (forced or sys.stdout.isatty())
 
     def echo(self, text: str = "") -> None:
         click.echo(text, color=self.color)
@@ -118,14 +119,20 @@ def markdown_summary(result: Result) -> str:
 
 def read_stdin(what: str) -> str:
     """Read all of stdin for an explicit '-' argument; never wait on a terminal."""
+    from blogus.shared.exceptions import InvalidInput
+
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None and (ctx.find_root().obj or {}).get("no_input"):
+        raise InvalidInput(
+            f"--no-input forbids reading {what} from standard input; pass a file or the value instead",
+            next=["drop --no-input, or use a file path"],
+        )
     stream = sys.stdin
     try:
         is_tty = stream is None or stream.isatty()
     except (AttributeError, ValueError):
         is_tty = True
     if is_tty:
-        from blogus.shared.exceptions import InvalidInput
-
         raise InvalidInput(
             f"{what} '-' reads standard input, which is a terminal here; pipe the content in",
             next=[f"echo '...' | blogus ... {what} -"],
@@ -165,7 +172,7 @@ def run(name: str, render: Callable[[Result, Out], None] | None = None, fmt_opti
             except BlogusError as e:
                 emit_error(out, name, e.to_dict())
                 ctx.exit(2)
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, click.exceptions.Abort):
                 if out.json:
                     out.dump(
                         error_envelope(

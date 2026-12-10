@@ -11,7 +11,7 @@ with your shell. If `blogus` isn't installed, use `uvx blogus` in its place.
 
 ## Ground rules
 
-- Add `--json` when you will read the output. stdout is one JSON object:
+- Add `--json` when you will read the output (`--help` is the only plain-text output). stdout is one JSON object:
   `{"ok", "data", "findings": [{"code","severity","path","message","next"}], "error", "next"}`.
 - Exit codes: `0` ok, `1` error findings to act on (a changed prompt, a
   broken file; warnings alone exit 0), `2` blogus could not run (the `error`

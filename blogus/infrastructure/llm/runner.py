@@ -105,10 +105,14 @@ def _json(text: str) -> dict:
         data = json.loads(match.group(0) if match else text)
     except (json.JSONDecodeError, AttributeError):
         raise ProviderError(
-            "the judge model did not return JSON; try another --judge", next=[]
+            "the judge model did not return JSON; try another --judge",
+            next=["--judge anthropic/claude-sonnet-5-5"],
         ) from None
     if not isinstance(data, dict):
-        raise ProviderError("the judge model returned JSON that is not an object", next=[])
+        raise ProviderError(
+            "the judge model returned JSON that is not an object",
+            next=["--judge anthropic/claude-sonnet-5-5"],
+        )
     return data
 
 

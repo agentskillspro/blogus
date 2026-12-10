@@ -85,7 +85,10 @@ TOOLS = [
         "Fill a .prompt file's {{variables}}; returns the messages. Does not call a model.",
         {
             "name": {"type": "string"},
-            "vars": {"type": "object", "additionalProperties": {"type": "string"}},
+            "vars": {
+                "type": "object",
+                "additionalProperties": {"type": ["string", "number", "boolean"]},
+            },
         },
         ["name"],
     ),
@@ -109,7 +112,10 @@ EXEC_TOOL = _tool(
     "and costs money: ask the user first.",
     {
         "name": {"type": "string"},
-        "vars": {"type": "object", "additionalProperties": {"type": "string"}},
+        "vars": {
+            "type": "object",
+            "additionalProperties": {"type": ["string", "number", "boolean"]},
+        },
         "model": {"type": "string"},
     },
     ["name"],

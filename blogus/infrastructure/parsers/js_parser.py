@@ -92,11 +92,51 @@ class JSDetectedPrompt:
         return json.dumps(self.payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-def lex(source: str) -> list[str]:
-    """Per character: 'c' code, 's' string/template literal, 'm' comment."""
+# After one of these characters (or keywords), "/" starts a regex literal,
+# not a division.
+REGEX_AFTER_CHARS = set("(,=:[!&|?{};+-*%<>~^")
+REGEX_AFTER_WORDS = {
+    "return",
+    "typeof",
+    "case",
+    "do",
+    "else",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "yield",
+    "await",
+    "instanceof",
+}
+
+
+def lex(source: str) -> tuple[list[str], dict[int, int]]:
+    """Classify each character: 'c' code, 's' string or template text, 'r' regex
+    literal, 'm' comment. Also returns {start: end} for every top-level template
+    literal (end exclusive), so its full text, ${...} included, can be read."""
     kinds = ["c"] * len(source)
+    templates: dict[int, int] = {}
     i, n = 0, len(source)
-    template_depth: list[int] = []  # brace depth inside ${...} of template literals
+    # One entry per open ${...}: [brace depth, index of the template's opening backtick].
+    stack: list[list[int]] = []
+    last_sig = ""  # last significant code token, to tell regex from division
+
+    def read_template(j: int) -> int:
+        """Scan template text from j until the closing backtick or the next ${."""
+        while j < n:
+            if source[j] == "\\":
+                j += 2
+                continue
+            if source[j] == "`":
+                return j + 1
+            if source[j] == "$" and j + 1 < n and source[j + 1] == "{":
+                return j + 2
+            j += 1
+        return n
+
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
@@ -112,40 +152,62 @@ def lex(source: str) -> list[str]:
             kinds[i:j] = ["m"] * (j - i)
             i = j
             continue
+        if ch == "/" and (
+            last_sig == "" or last_sig in REGEX_AFTER_CHARS or last_sig in REGEX_AFTER_WORDS
+        ):
+            j, in_class = i + 1, False
+            while j < n and source[j] != "\n":
+                c = source[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    j += 1
+                    while j < n and (source[j].isalnum() or source[j] == "_"):
+                        j += 1  # flags
+                    break
+                j += 1
+            kinds[i:j] = ["r"] * (j - i)
+            i, last_sig = j, ")"
+            continue
         if ch in "\"'":
             j = i + 1
             while j < n and source[j] != ch and source[j] != "\n":
                 j += 2 if source[j] == "\\" else 1
             j = min(j + 1, n)
             kinds[i:j] = ["s"] * (j - i)
-            i = j
+            i, last_sig = j, ")"
             continue
-        if ch == "`" or (ch == "}" and template_depth and template_depth[-1] == 0):
-            if ch == "}":
-                template_depth.pop()
-            j = i + 1
-            while j < n:
-                if source[j] == "\\":
-                    j += 2
-                    continue
-                if source[j] == "`":
-                    j += 1
-                    break
-                if source[j] == "$" and j + 1 < n and source[j + 1] == "{":
-                    template_depth.append(0)
-                    j += 2
-                    break
-                j += 1
+        if ch == "`" or (ch == "}" and stack and stack[-1][0] == 0):
+            opening = i if ch == "`" else stack.pop()[1]
+            j = read_template(i + 1)
             kinds[i:j] = ["s"] * (j - i)
-            i = j
+            if source[j - 2 : j] == "${" and j <= n and source[j - 1] == "{":
+                stack.append([0, opening])
+            elif not stack:
+                templates[opening] = j  # a whole top-level template literal
+            i, last_sig = j, ")"
             continue
-        if template_depth:
+        if stack:
             if ch == "{":
-                template_depth[-1] += 1
+                stack[-1][0] += 1
             elif ch == "}":
-                template_depth[-1] -= 1
+                stack[-1][0] -= 1
+        if not ch.isspace():
+            if ch.isalnum() or ch in "_$":
+                j = i
+                while j < n and (source[j].isalnum() or source[j] in "_$"):
+                    j += 1
+                last_sig = source[i:j]
+                i = j
+                continue
+            last_sig = ch
         i += 1
-    return kinds
+    return kinds, templates
 
 
 class JSPromptParser:
@@ -166,7 +228,7 @@ class JSPromptParser:
         self._file = Path(filename)
         self._source = source
         self._lines = source.splitlines()
-        self._kinds = lex(source)
+        self._kinds, self._templates = lex(source)
         self._line_starts = [0]
         for m in re.finditer("\n", source):
             self._line_starts.append(m.end())
@@ -198,6 +260,8 @@ class JSPromptParser:
             pos += 1
         if pos >= len(self._source) or self._source[pos] not in "\"'`" or self._kinds[pos] != "s":
             return None
+        if pos in self._templates:  # the whole template, ${...} expressions included
+            return self._source[pos + 1 : self._templates[pos] - 1]
         end = pos
         while end < len(self._kinds) and self._kinds[end] == "s":
             end += 1

@@ -245,8 +245,11 @@ class PromptParser:
         if isinstance(goal, str):
             goal = goal.strip()
 
+        name = data.get("name", "untitled")
+        if not isinstance(name, str):
+            raise PromptParseError(f"name must be a string, got {name!r}")
         return PromptMetadata(
-            name=data.get("name", "untitled"),
+            name=name,
             description=data.get("description", ""),
             author=data.get("author", "unknown"),
             category=data.get("category", "general"),

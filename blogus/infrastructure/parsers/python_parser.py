@@ -78,12 +78,12 @@ class _Scope:
     def __init__(self, node: ast.AST, parent: "_Scope | None"):
         self.node = node
         self.parent = parent
-        self.assigns: dict[str, list[tuple[int, ast.AST | None]]] = {}
+        self.assigns: dict[str, list[tuple[tuple[int, int], ast.AST | None]]] = {}
         self.is_class = isinstance(node, ast.ClassDef)
 
     @property
-    def start(self) -> int:
-        return getattr(self.node, "lineno", 0)
+    def start(self) -> tuple[int, int]:
+        return (getattr(self.node, "lineno", 0), getattr(self.node, "col_offset", 0))
 
 
 class PythonPromptParser:
@@ -131,7 +131,7 @@ class PythonPromptParser:
     def _build_scopes(self, node: ast.AST, scope: _Scope) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                scope.assigns.setdefault(child.name, []).append((child.lineno, child))
+                scope.assigns.setdefault(child.name, []).append((_pos(child), child))
                 inner = _Scope(child, scope)
                 self._scope_of[id(child)] = inner
                 self._build_scopes(child, inner)
@@ -162,14 +162,14 @@ class PythonPromptParser:
                 ):
                     for n in ast.walk(t):
                         if isinstance(n, ast.Name):
-                            scope.assigns.setdefault(n.id, []).append((child.lineno, None))
+                            scope.assigns.setdefault(n.id, []).append((_pos(child), None))
             for target in targets:
                 if isinstance(target, ast.Name):
-                    scope.assigns.setdefault(target.id, []).append((child.lineno, value))
+                    scope.assigns.setdefault(target.id, []).append((_pos(child), value))
                 elif isinstance(target, (ast.Tuple, ast.List)):
                     for elt in ast.walk(target):  # unpacking: value unknown
                         if isinstance(elt, ast.Name):
-                            scope.assigns.setdefault(elt.id, []).append((child.lineno, None))
+                            scope.assigns.setdefault(elt.id, []).append((_pos(child), None))
             self._build_scopes(child, scope)
 
     # ----------------------------------------------------------------- visit
@@ -216,11 +216,11 @@ class PythonPromptParser:
         payload: dict = {}
         for kw in node.keywords:
             if kw.arg is None:
-                payload.setdefault("**", []).append(self._repr(kw.value, scope, node.lineno, 0))
+                payload.setdefault("**", []).append(self._repr(kw.value, scope, _pos(node), 0))
             elif kw.arg in PROMPT_KEYWORDS:
-                payload[kw.arg] = self._repr(kw.value, scope, node.lineno, 0)
+                payload[kw.arg] = self._repr(kw.value, scope, _pos(node), 0)
         if not payload and node.args:
-            payload["args"] = [self._repr(a, scope, node.lineno, 0) for a in node.args]
+            payload["args"] = [self._repr(a, scope, _pos(node), 0) for a in node.args]
         if not payload:
             return
         stmt_line = stmt.lineno if stmt is not None else node.lineno
@@ -245,30 +245,30 @@ class PythonPromptParser:
 
     # -------------------------------------------------------- representation
 
-    def _lookup(self, name: str, scope: _Scope, line: int):
-        """(value, scope, line) bound to `name` at `line` in `scope`, Python-style, or None."""
+    def _candidates(self, name: str, scope: _Scope, pos: tuple[int, int]) -> list:
+        """Every value `name` may hold at `pos`, as [(value, scope, position)].
+
+        In the scope that reads it: each assignment before `pos` (branches and
+        loops make any of them possible). In an enclosing function or the
+        module, read later when the inner code runs: every assignment. So a
+        change to any value the call could send changes its hash.
+        """
         current: _Scope | None = scope
-        at, innermost = line, True
+        at, innermost = pos, True
         while current is not None:
             if current.is_class and not innermost:
                 current = current.parent  # class bodies are not visible from methods
                 continue
             binds = current.assigns.get(name)
             if binds:
-                if current.parent is None and not innermost:
-                    chosen = binds[-1]  # a module global, read when the function runs
-                else:
-                    before = [b for b in binds if b[0] < at]
-                    if not before:
-                        return None  # a local not assigned yet at this point
-                    chosen = before[-1]
-                return chosen[1], current, chosen[0]
+                chosen = [b for b in binds if b[0] < at] if innermost else binds
+                return [(value, current, where) for where, value in chosen]
             at = current.start
             current = current.parent
             innermost = False
-        return None
+        return []
 
-    def _repr(self, node: ast.AST | None, scope: _Scope, line: int, depth: int):
+    def _repr(self, node: ast.AST | None, scope: _Scope, line: tuple[int, int], depth: int):
         if node is None:
             return {"expr": "?"}
         if depth > MAX_DEPTH:
@@ -309,11 +309,15 @@ class PythonPromptParser:
                     out["{" + ast.unparse(key) + "}"] = r(value)
             return out
         if isinstance(node, ast.Name):
-            found = self._lookup(node.id, scope, line)
-            if found is None or found[0] is None or isinstance(found[0], ast.stmt):
+            values = [
+                {"ref": node.id}
+                if v is None or isinstance(v, ast.stmt)
+                else self._repr(v, where, at, depth + 1)
+                for v, where, at in self._candidates(node.id, scope, line)
+            ]
+            if not values:
                 return {"ref": node.id}
-            value, where, at = found
-            return self._repr(value, where, at, depth + 1)
+            return values[0] if len(values) == 1 else {"one_of": values}
         if isinstance(node, ast.Call):
             out: dict = {"call": ast.unparse(node.func)}
             if isinstance(node.func, ast.Attribute):
@@ -391,6 +395,10 @@ class PythonPromptParser:
                     )
                 )
         return found
+
+
+def _pos(node: ast.AST) -> tuple[int, int]:
+    return (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
 
 
 def _display(payload: dict) -> str:

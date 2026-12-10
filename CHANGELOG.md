@@ -17,7 +17,8 @@ question: did any prompt this repo ships change without review?
 - `blogus diff [ref]`: what changed since `prompts.lock` was last committed.
 - `blogus` with no arguments prints a status summary and what to run next.
 - `--json` on every command: one envelope on stdout with stable finding codes
-  and a `next` list. Exit codes: 0 ok, 1 findings, 2 error.
+  and a `next` list (`--help` stays plain text; `mcp` speaks JSON-RPC). Exit
+  codes: 0 ok, 1 error findings, 2 error, 130 interrupted.
 - `blogus mcp`: an MCP server for Claude Code, Codex and other agents.
 - `skills/blogus/SKILL.md`, a GitHub Action (`agentskillspro/blogus@v0`) and a
   pre-commit hook.

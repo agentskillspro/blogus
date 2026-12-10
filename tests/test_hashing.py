@@ -51,3 +51,19 @@ def test_marker_prefix_matching():
     assert hashing.hash_matches(full[:12].upper(), full)
     assert not hashing.hash_matches(full[:8], full)  # too short to trust
     assert not hashing.hash_matches("0" * 16, full)
+
+
+CODE = json.loads(
+    (Path(__file__).parent / "vectors" / "code_hash.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", CODE["cases"], ids=lambda c: c["name"])
+def test_code_extraction_vectors(case):
+    from blogus.infrastructure.parsers.js_parser import JSPromptParser
+    from blogus.infrastructure.parsers.python_parser import PythonPromptParser
+
+    parser = PythonPromptParser() if case["language"] == "python" else JSPromptParser()
+    [call] = [d for d in parser.parse_string(case["source"]) if d.detection_type == "llm_call"]
+    assert call.hash_input == case["hash_input"]
+    assert hashing.hash_text(call.hash_input) == case["sha256"]

@@ -60,7 +60,11 @@ def load_prompt(
     defaults = {v.name: v.default for v in parsed.metadata.variables if v.default is not None}
     missing = [v for v in missing if v not in defaults]
     if missing:
-        raise InvalidInput(f"{name} needs {', '.join(missing)}", next=[], code="missing_variables")
+        raise InvalidInput(
+            f"{name} needs {', '.join(missing)}",
+            next=[f"load_prompt({name!r}, " + ", ".join(f"{m}=..." for m in missing) + ")"],
+            code="missing_variables",
+        )
     return parser.to_messages(
         parsed.blocks, {**defaults, **{k: str(v) for k, v in variables.items()}}
     )

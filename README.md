@@ -49,7 +49,7 @@ You get each prompt blogus recognises, wherever it lives, with a content hash:
 - `.prompt` files (YAML front matter plus a `{{variable}}` template)
 - **Agent skills**: every `SKILL.md` directory, hashed together with its reference files and scripts
 - **Agent instructions**: `CLAUDE.md`, `AGENTS.md`, `.cursor/rules`, `.github/copilot-instructions.md`, and more
-- **LLM calls in code**: OpenAI, Anthropic and LiteLLM calls in Python; OpenAI, Anthropic, Vercel AI SDK and LangChain calls in JS/TS. The hash covers every argument that carries the prompt (messages, system, input, ...); string constants in the same file, like `SYSTEM_PROMPT`, are followed. Prompts assembled at runtime from other modules are not, so for those use `.prompt` files and `load_prompt`.
+- **LLM calls in code**: OpenAI, Anthropic and LiteLLM calls in Python; OpenAI, Anthropic, Vercel AI SDK and LangChain calls in JS/TS. In Python the hash covers every argument that carries the prompt (messages, system, input, ...), and names are followed within the file the way Python would resolve them (if a name could hold several values, all of them count); in JS/TS it covers the call's whole argument list plus the string constants it names. Prompts assembled at runtime from other modules are not, so for those use `.prompt` files and `load_prompt`.
 
 In a git repo `.gitignore` is respected. `node_modules`, `.venv`/`venv`, `dist`, `build` and similar folders are always skipped. See [what blogus detects](https://blogus.agentskillspro.com/docs/detection/).
 
@@ -116,10 +116,11 @@ older changes, `blogus history <name> --patch`.
 
 ### "Let my coding agent check prompts itself"
 
-Every command takes `--json` and prints one JSON document; exit codes are `0`
-ok, `1` errors to fix (warnings alone don't fail), `2` couldn't run, and
-errors say which command to run next. Nothing waits for input without a
-terminal.
+Every command takes `--json` and prints one JSON document (only `--help` is
+plain text); exit codes are `0` ok, `1` errors to fix (warnings alone don't
+fail), `2` couldn't run, and errors name a command that helps. Nothing
+prompts without a terminal: `fix` needs `--yes`, and `-` arguments only read
+piped input.
 
 ```sh
 claude mcp add blogus -- uvx blogus mcp      # Claude Code

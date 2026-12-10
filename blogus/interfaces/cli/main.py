@@ -45,6 +45,8 @@ def _render_status(r, out: Out) -> None:
     d = r.data
     c = d["artifacts"]
     out.echo(f"Project  {d['root']}")
+    if d.get("discovery") == "filesystem":
+        out.note("not a git repository: .gitignore is not applied (see scan.exclude)")
     out.echo(
         f"Found    {c['prompt-file']} prompt file(s), {c['skill']} skill(s), "
         f"{c['agent-instructions']} instruction file(s), {c['code']} LLM call(s) in code"
@@ -75,6 +77,8 @@ def status_cmd(path=None, out=None):
 
 def _render_scan(r, out: Out) -> None:
     arts = r.data["artifacts"]
+    if r.data.get("discovery") == "filesystem":
+        out.note("not a git repository: .gitignore is not applied (see scan.exclude)")
     if not arts:
         out.echo("No prompts found.")
         return
@@ -223,9 +227,15 @@ def read_vars(pairs, vars_json) -> dict:
         try:
             loaded = json.loads(raw)
         except json.JSONDecodeError as e:
-            raise InvalidInput(f"--vars-json is not valid JSON: {e}", next=[]) from e
+            raise InvalidInput(
+                f"--vars-json is not valid JSON: {e}",
+                next=["blogus render <name> --var NAME=VALUE"],
+            ) from e
         if not isinstance(loaded, dict):
-            raise InvalidInput("--vars-json must be a JSON object", next=[])
+            raise InvalidInput(
+                '--vars-json must be a JSON object like {"text": "..."}',
+                next=["blogus render <name> --var NAME=VALUE"],
+            )
         values = {**{k: str(v) for k, v in loaded.items()}, **values}
     return values
 

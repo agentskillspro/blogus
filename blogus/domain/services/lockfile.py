@@ -271,9 +271,11 @@ def compare(lock: Lock, scan: ScanResult, kinds: tuple[str, ...]) -> list[Change
         return sorted(changes, key=lambda c: c.id)
 
     for entry_id, entry in lock.entries.items():
-        if entry.get("kind") not in kinds:
-            continue
         artifact = current.get(entry_id)
+        # What is on disk decides the kind: a lock entry can't opt out of a
+        # check by claiming another kind.
+        if entry.get("kind") not in kinds and (artifact is None or artifact.kind not in kinds):
+            continue
         if artifact is None:
             changes.append(
                 Change(
@@ -285,10 +287,14 @@ def compare(lock: Lock, scan: ScanResult, kinds: tuple[str, ...]) -> list[Change
                     locked=entry["sha256"],
                 )
             )
-        elif artifact.sha256 != entry["sha256"] or (
-            artifact.files is not None
-            and isinstance(entry.get("files"), dict)
-            and artifact.files != entry["files"]
+        elif (
+            artifact.sha256 != entry["sha256"]
+            or artifact.kind != entry.get("kind")
+            or (
+                artifact.files is not None
+                and isinstance(entry.get("files"), dict)
+                and artifact.files != entry["files"]
+            )
         ):
             files = None
             if artifact.files is not None and isinstance(entry.get("files"), dict):

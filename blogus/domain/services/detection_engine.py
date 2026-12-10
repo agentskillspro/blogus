@@ -94,6 +94,7 @@ class ScanProblem:
     path: str
     message: str
     line: int | None = None
+    code: str = "scan.unreadable"  # stable finding code
 
 
 @dataclass
@@ -114,6 +115,15 @@ class ScanResult:
         return out
 
 
+def clean_name(value, fallback: str) -> str:
+    """A name fit for the lock: a single line of at most 200 characters."""
+    if isinstance(value, str):
+        value = " ".join(value.split())
+        if 0 < len(value) <= 200:
+            return value
+    return fallback
+
+
 def _read(root: Path, rel: str) -> bytes:
     return (root / rel).read_bytes()
 
@@ -131,7 +141,8 @@ def scan(
         result.problems.append(
             ScanProblem(
                 rel.encode("utf-8", "replace").decode("utf-8"),
-                "file name has a newline, backslash or invalid UTF-8; blogus skips it",
+                "file name has a newline, backslash or invalid UTF-8, so blogus can't lock it; rename it",
+                code="scan.unsupported-name",
             )
         )
 
@@ -163,11 +174,11 @@ def _scan_prompt_files(root: Path, files: list[str], result: ScanResult) -> None
             parsed.file_path = root / rel
             result.prompt_files[rel] = parsed
             if parsed.metadata.name and parsed.metadata.name != "untitled":
-                name = parsed.metadata.name
+                name = clean_name(parsed.metadata.name, name)
             if parsed.metadata.description:
                 meta["description"] = parsed.metadata.description
         except (PromptParseError, UnicodeDecodeError) as e:
-            result.problems.append(ScanProblem(rel, f"cannot parse: {e}"))
+            result.problems.append(ScanProblem(rel, f"cannot parse: {e}", code="prompt.parse"))
         result.artifacts.append(
             Artifact(
                 id=rel,
@@ -193,8 +204,7 @@ def _scan_skills(root: Path, files: list[str], result: ScanResult) -> None:
         if fm is None:
             meta["frontmatter"] = False
         else:
-            if isinstance(fm.get("name"), str) and fm["name"].strip():
-                name = fm["name"].strip()
+            name = clean_name(fm.get("name"), name)
             if isinstance(fm.get("description"), str):
                 meta["description"] = fm["description"].strip()
         result.artifacts.append(
@@ -260,8 +270,10 @@ def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
                 result.problems.append(
                     ScanProblem(
                         rel,
-                        f"marker name {marker.name!r} is used twice in this file",
+                        f"marker name {marker.name!r} is used twice in this file; "
+                        f"this call is locked as {artifact_id.split('#', 1)[1]}",
                         d.marker_line,
+                        code="marker.duplicate",
                     )
                 )
             taken.add(artifact_id)

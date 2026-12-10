@@ -151,9 +151,13 @@ class AspClient:
         if status == 403:
             return ApiError(f"not allowed{detail}", next=["blogus whoami"], code="forbidden")
         if status == 404:
-            return ApiError(f"not found: {path}{detail}", next=[], code="not_found")
+            return ApiError(
+                f"not found: {path}{detail}",
+                next=["blogus push", "check ASP_API_URL"],
+                code="not_found",
+            )
         if status == 409:
-            return ApiError(f"conflict{detail}", next=[], code="conflict")
+            return ApiError(f"conflict{detail}", next=["retry the command"], code="conflict")
         if status in (400, 413, 422):
             return ApiError(
                 f"the server rejected the request{detail}", next=["blogus verify"], code="rejected"
@@ -162,7 +166,9 @@ class AspClient:
             return ApiError(f"rate limited{detail}", next=["wait and retry"], code="rate_limited")
         if status == 501:
             return ApiError(
-                f"{self.base} does not support this yet{detail}", next=[], code="unsupported"
+                f"{self.base} does not support this yet{detail}",
+                next=["uv tool upgrade blogus", "check ASP_API_URL"],
+                code="unsupported",
             )
         return ApiError(
             f"{self.base} returned HTTP {status}{detail}", next=["retry later"], code="server"
