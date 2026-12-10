@@ -21,9 +21,12 @@ from pathlib import Path
 
 # Most specific first: the first pattern to claim a call position wins.
 LLM_CALL_PATTERNS = [
-    (r"\bchat\.completions\.(?:create|parse)\s*\(", "openai"),
-    (r"\bresponses\.create\s*\(", "openai"),
-    (r"\bmessages\.(?:create|stream)\s*\(", "anthropic"),
+    # Whitespace and line breaks may separate the parts of a chain:
+    #   client.messages
+    #     .create({...})
+    (r"\bchat\s*\??\.\s*completions\s*\??\.\s*(?:create|parse)\s*\(", "openai"),
+    (r"\bresponses\s*\??\.\s*create\s*\(", "openai"),
+    (r"\bmessages\s*\??\.\s*(?:create|stream)\s*\(", "anthropic"),
     (r"\b(?:generateText|streamText|generateObject|streamObject)\s*\(", "vercel-ai"),
     (r"\.invoke\s*\(\s*\[", "langchain"),
 ]
@@ -41,7 +44,7 @@ PROP_ASSIGN = re.compile(
     r"(?<![\w$.])([A-Za-z_$][\w$]*)(?:\??\.[A-Za-z_$][\w$]*|\[[^\]\n]*\])+\s*(?:[-+]|\?\?)?=(?![=>])\s*"
 )
 # const { a, b: c } = value / const [x, y] = value: each name depends on value.
-DESTRUCTURE = re.compile(r"\b(?:const|let|var)\s*([{\[][^=;]*[}\]])\s*=(?![=>])\s*")
+DESTRUCTURE = re.compile(r"\b(?:const|let|var)\s*([{\[])")
 IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 FUNCTION_PATTERNS = [
     re.compile(r"(?:async\s+)?function\s*\*?\s*(\w+)"),
@@ -330,8 +333,10 @@ class JSPromptParser:
             while literal_end < end and self._kinds[literal_end] == "q":
                 literal_end += 1
         if text is not None and not self._source[literal_end:end].strip():
-            names = set(IDENT.findall(" ".join(re.findall(r"\$\{([^}]*)\}", text))))
-            return text, names
+            if pos in self._templates:  # names used in its ${...} parts (code inside the template)
+                return text, set(IDENT.findall(self._code_only(pos, literal_end)))
+            # A quoted '${x}' is literal text, not a template: tag it so the two never hash alike.
+            return ({"string": text} if "${" in text else text), set()
         # Tagged, so an expression never hashes like a string with the same text.
         return {"expr": self._normalized(pos, end)}, set(IDENT.findall(self._code_only(pos, end)))
 
@@ -349,22 +354,43 @@ class JSPromptParser:
                 if not self._is_code(m.start()):
                     continue
                 value = self._value_at(m.end())
-                if value is not None:
+                if value is None:
+                    continue
+                assigned = self._source[
+                    m.start() : m.end()
+                ].rstrip()  # "prompt +=", "opts.system ="
+                op = re.search(r"(?:\?\?|\|\||&&|[-+*/%&|^])?=$", assigned).group(0)
+                target = re.sub(r"\s+", "", assigned[: -len(op)])
+                if pattern is PROP_ASSIGN or op != "=":
+                    # obj.key = v, x += v: record where and how, not just the value
+                    add(m.group(1), ({"set": target, "op": op, "value": value[0]}, value[1]))
+                else:
                     add(m.group(1), value)
         for m in DESTRUCTURE.finditer(self._source):
             if not self._is_code(m.start()):
                 continue
-            value = self._value_at(m.end())
-            if value is not None:
-                for name in set(IDENT.findall(m.group(1))):
-                    add(name, ({"from": value[0]}, value[1]))
+            open_pos = m.start(1)
+            close = self._call_end(open_pos)  # the whole pattern, defaults included
+            rest = self._source[close : close + 50]
+            eq = re.match(r"\s*=(?![=>])\s*", rest)
+            if not eq:
+                continue
+            value = self._value_at(close + eq.end())
+            if value is None:
+                continue
+            pattern_text = self._normalized(open_pos, close)
+            for name in set(IDENT.findall(self._code_only(open_pos, close))):
+                add(name, ({"from": value[0], "pattern": pattern_text}, value[1]))
         return found
 
     def _refs(self, names: set[str]) -> dict:
         """Values of `names` and, transitively, of the names those values use."""
         refs: dict = {}
         todo = sorted(n for n in names if n in self._consts)
-        while todo and len(refs) < 200:
+        while todo:
+            if len(refs) >= 200:
+                self.uncertain = True  # too many to follow: hash the whole file
+                break
             name = todo.pop()
             if name in refs:
                 continue
@@ -440,8 +466,16 @@ class JSPromptParser:
         claimed: list[tuple[int, int]] = []
         for pattern, api in LLM_CALL_PATTERNS:
             for m in re.finditer(pattern, self._source):
-                if self._kinds[m.start()] == "m" or any(s <= m.start() < e for s, e in claimed):
+                if any(s <= m.start() < e for s, e in claimed):
                     continue
+                # A whole-line // comment is commented-out code: skip it. Call
+                # text in a block or trailing comment may be a misread (a regex
+                # like /[/*]/ looks like a comment opener): treat as uncertain.
+                if self._kinds[m.start()] == "m":
+                    line = self._line_of(m.start())
+                    if self._comment_line(line) and self._lines[line - 1].lstrip().startswith("//"):
+                        continue
+                    self.uncertain = True
                 # Call-like text the lexer put inside a string, template or
                 # regex is either literal text or a sign the lexer misread the
                 # file. Either way the extraction can't be trusted: report it,
@@ -484,7 +518,7 @@ class JSPromptParser:
                         payload=payload,
                         messages=messages,
                         incomplete=not in_code or end >= len(self._source),
-                        markable=in_code,
+                        markable=in_code and self._safe_marker_line(stmt_line),
                     )
                 )
 
@@ -513,6 +547,13 @@ class JSPromptParser:
         return None
 
     # ----------------------------------------------------------------- markers
+
+    def _safe_marker_line(self, line: int) -> bool:
+        """A `//` comment can go above `line` without landing in a string or template."""
+        start = self._line_starts[line - 1]
+        if start >= len(self._kinds) or self._kinds[start] != "c":
+            return False
+        return not any(s < start < e for s, e in self._templates.items())
 
     def _comment_line(self, line: int) -> bool:
         text = self._lines[line - 1] if 0 < line <= len(self._lines) else ""

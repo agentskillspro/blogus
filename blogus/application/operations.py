@@ -350,6 +350,8 @@ def check(cfg: Config, strict: bool = False) -> Result:
                 )
             )
     for a in result.by_kind("code"):
+        if a.meta.get("whole_file"):
+            continue  # hashed as a whole file: marker hashes don't apply (code.whole-file says so)
         if a.marker and a.marker.hash and not hash_matches(a.marker.hash, a.sha256):
             findings.append(
                 Finding(
@@ -675,6 +677,8 @@ def fix(cfg: Config, apply: bool) -> Result:
     taken = {a.marker.name for a in result.artifacts if a.marker and a.marker.name}
     plan = []
     for a in result.artifacts:
+        if a.meta.get("whole_file"):
+            continue  # a marker can't hold the hash of the file it is written into
         if a.marker:
             if a.marker.hash and not hash_matches(a.marker.hash, a.sha256):
                 plan.append(

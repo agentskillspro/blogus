@@ -43,6 +43,7 @@ MAX_DEPTH = 12
 # names are reassigned; beyond it, source text stands in for values.
 MAX_WORK = 2000
 PARTIAL = (ast.Assign, ast.AugAssign, ast.AnnAssign)
+LOOPS = (ast.For, ast.AsyncFor)
 COMPOUND: tuple = tuple(
     getattr(ast, n)
     for n in ("If", "For", "AsyncFor", "While", "Try", "TryStar", "With", "AsyncWith", "Match")
@@ -191,9 +192,13 @@ class PythonPromptParser:
                     if isinstance(child, (ast.For, ast.AsyncFor))
                     else [i.optional_vars for i in child.items if i.optional_vars is not None]
                 ):
+                    loop = isinstance(child, (ast.For, ast.AsyncFor))
                     for n in ast.walk(t):
                         if isinstance(n, ast.Name):
-                            scope.assigns.setdefault(n.id, []).append((_pos(child), None, child))
+                            # for x in items: x is "each of items"; with ... as x: unknown
+                            scope.assigns.setdefault(n.id, []).append(
+                                (_pos(child), child if loop else None, child)
+                            )
             for target in targets:
                 base = target
                 while isinstance(base, (ast.Subscript, ast.Attribute)):
@@ -326,9 +331,30 @@ class PythonPromptParser:
             self._compound_cache[key] = tuple(reversed(path))
         return self._compound_cache[key]
 
+    def _loops_around(self, node: ast.AST) -> set[int]:
+        found, cur = set(), self._parents.get(id(node))
+        while cur is not None and not isinstance(
+            cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Module)
+        ):
+            if isinstance(cur, (ast.For, ast.AsyncFor, ast.While)):
+                found.add(id(cur))
+            cur = self._parents.get(id(cur))
+        return found
+
+    def _inside(self, node: ast.AST, ancestors: set[int]) -> bool:
+        cur = self._parents.get(id(node))
+        while cur is not None:
+            if id(cur) in ancestors:
+                return True
+            cur = self._parents.get(id(cur))
+        return False
+
     def _always_before(self, assignment: ast.AST, reader: ast.AST) -> bool:
         """The assignment runs on every path to the read: it is in the same branch
-        of every compound statement around it as the read is."""
+        of every compound statement around it as the read is. A walrus inside an
+        expression may be skipped (and, or, if-else), so it never counts."""
+        if isinstance(assignment, ast.NamedExpr):
+            return False
         a, r = self._branch_path(assignment), self._branch_path(reader)
         return len(a) <= len(r) and r[: len(a)] == a
 
@@ -354,6 +380,13 @@ class PythonPromptParser:
                     self._budget -= len(binds)
                     return [(value, current, (where, node)) for where, value, node in binds]
                 chosen = []
+                # Inside a loop, an assignment later in the loop reaches the next iteration.
+                loops = self._loops_around(anchor)
+                if loops:
+                    for where, value, node in binds:
+                        if where >= at and self._inside(node, loops):
+                            chosen.append((value, current, (where, node)))
+                            self._budget -= 1
                 for where, value, node in reversed([b for b in binds if b[0] < at]):
                     chosen.append((value, current, (where, node)))
                     self._budget -= 1
@@ -407,6 +440,12 @@ class PythonPromptParser:
                     inner = r(value.value)
                     if isinstance(inner, dict) and set(inner) == {"ref"}:
                         inner = "{" + ast.unparse(value.value) + "}"
+                    if value.conversion != -1 or value.format_spec is not None:  # {x!r:.2f}
+                        inner = {
+                            "value": inner,
+                            "conversion": value.conversion,
+                            "format": r(value.format_spec) if value.format_spec else None,
+                        }
                     parts.append(inner)
             if all(isinstance(p, str) for p in parts):
                 return "".join(parts)
@@ -416,6 +455,10 @@ class PythonPromptParser:
             if isinstance(left, str) and isinstance(right, str):
                 return left + right
             return {"concat": [left, right]}
+        if isinstance(node, ast.BinOp):  # "Say %s" % s, and other operators
+            return {"op": type(node.op).__name__, "left": r(node.left), "right": r(node.right)}
+        if isinstance(node, ast.Starred):
+            return {"spread": r(node.value)}
         if isinstance(node, (ast.List, ast.Tuple)):
             return [r(e) for e in node.elts]
         if isinstance(node, ast.Dict):
@@ -434,7 +477,9 @@ class PythonPromptParser:
         if isinstance(node, ast.Name):
             values = [
                 {"ref": node.id}
-                if v is None or (isinstance(v, ast.stmt) and not isinstance(v, PARTIAL))
+                if v is None or (isinstance(v, ast.stmt) and not isinstance(v, PARTIAL + LOOPS))
+                else {"each": self._repr(v.iter, where, at, depth + 1)}
+                if isinstance(v, LOOPS)
                 else self._repr(v, where, at, depth + 1)
                 for v, where, at in self._candidates(node.id, scope, line)
             ]

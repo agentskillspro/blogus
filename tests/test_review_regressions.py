@@ -831,3 +831,77 @@ def test_mcp_exec_announces_the_provider(project, monkeypatch, capsys):
     )
     assert out["isError"] is False
     assert "sending prompt 'summarize'" in capsys.readouterr().err
+
+
+# ----------------------------------------------------- round 5 of the review
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'import openai\nclient = openai.OpenAI()\ns = "first"\nfor i in range(2):\n    client.responses.create(input=s)\n    s = "OLD"\n',
+        'import openai\nclient = openai.OpenAI()\nfor s in ["OLD"]:\n    client.responses.create(input=s)\n',
+        'import openai\nclient = openai.OpenAI()\ns = "OLD"\nready and (s := "OTHER")\nclient.responses.create(input=s)\n',
+        'import openai\nclient = openai.OpenAI()\ns = "OLD"\nclient.responses.create(input="Say %s" % s)\n',
+        'import openai\nclient = openai.OpenAI()\nm = [{"role": "user", "content": "OLD"}]\nclient.responses.create(input=[*m])\n',
+    ],
+    ids=["loop-carried", "for-target", "walrus-in-and", "percent-format", "spread"],
+)
+def test_python_round5_forms(src):
+    assert code_hash(src) != code_hash(src.replace("OLD", "NEW"))
+
+
+def test_fstring_format_spec_and_conversion_count():
+    src = 'import openai\nopenai.responses.create(input=f"Score: {x:.2f} {y!s}")\n'
+    assert code_hash(src) != code_hash(src.replace(".2f", ".4f"))
+    assert code_hash(src) != code_hash(src.replace("!s", "!r"))
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'client.messages\n    .create({system: "OLD"});\n',
+        'const {system = "fallback"} = {system: "OLD"};\nclient.messages.create({system});\n',
+        'const tone = "OLD";\nconst prompt = `${({}).x || tone}`;\nclient.messages.create({system: prompt});\n',
+    ],
+    ids=["multiline-chain", "destructuring-default", "template-interpolation"],
+)
+def test_js_round5_forms(src):
+    before = code_hash(src, JSPromptParser)
+    assert len(before) == 1 and before != code_hash(src.replace("OLD", "NEW"), JSPromptParser)
+
+
+def test_js_comment_like_regex_falls_back_to_whole_file(tmp_path):
+    src = 'if (ready) /[/*]/.test(value);\nclient.messages.create({system: "OLD"});\n'
+    (tmp_path / "a.js").write_text(src)
+    before = scan(tmp_path, ("code",)).artifacts
+    (tmp_path / "a.js").write_text(src.replace("OLD", "NEW"))
+    assert before and scan(tmp_path, ("code",)).artifacts[0].sha256 != before[0].sha256
+
+
+def test_js_syntax_distinctions():
+    t = 'const name = "w";\nconst prompt = `Hi ${name}`;\nclient.responses.create({input: prompt});\n'
+    q = "const name = \"w\";\nconst prompt = 'Hi ${name}';\nclient.responses.create({input: prompt});\n"
+    assert code_hash(t, JSPromptParser) != code_hash(q, JSPromptParser)
+    a = 'let prompt = "x";\nprompt += "second";\nclient.responses.create({input: prompt});\n'
+    assert code_hash(a, JSPromptParser) != code_hash(a.replace("+=", "="), JSPromptParser)
+    b = 'const opts = {system: "first"};\nopts.system = "second";\nclient.messages.create(opts);\n'
+    assert code_hash(b, JSPromptParser) != code_hash(
+        b.replace("opts.system", "opts.model"), JSPromptParser
+    )
+
+
+def test_fix_does_not_write_into_a_template_around_a_call(tmp_path):
+    src = 'const r = `Prefix\n${await client.responses.create({input: "hello"})}\nSuffix`;\n'
+    (tmp_path / "a.js").write_text(src)
+    assert blogus(tmp_path, "fix", "--yes").exit_code == 0
+    assert (tmp_path / "a.js").read_text() == src
+
+
+def test_whole_file_artifacts_get_no_marker_churn(tmp_path):
+    deep = "[" * 14 + '"x"' + "]" * 14
+    (tmp_path / "a.py").write_text(f"import openai\nopenai.responses.create(input={deep})\n")
+    for _ in range(2):
+        assert blogus(tmp_path, "fix", "--yes").exit_code == 0
+    doc = json.loads(blogus(tmp_path, "check", "--json").stdout)
+    assert not [f for f in doc["findings"] if f["code"] == "marker.outdated"]
