@@ -29,9 +29,9 @@ Run all three before you finish. If you change `skills/blogus/SKILL.md`,
 ## Rules that keep blogus usable by agents
 
 - stdout carries only the result. Logs, progress and banners go to stderr.
-- Every command takes `--json` and prints exactly one envelope (`application/result.py`). Exit `0` ok, `1` findings, `2` error.
+- Every command takes `--json` and prints exactly one envelope (`application/result.py`), also for usage errors and `--version`; `--json` wins over `--format`. `--help` text and the `mcp` protocol stream are the only exceptions. Exit `0` ok, `1` error findings, `2` error, `130` interrupted.
 - Errors are `BlogusError` subclasses with a stable `code` and a `next` list of commands that would help. Finding codes (`lock.changed`, ...) are stable: add new ones, don't rename.
-- Nothing may wait for input unless `interactive()` is true. Commands that edit user files need `--yes` without a terminal.
+- Nothing may wait for input unless `interactive()` is true. `fix` (which edits source files) needs `--yes` without a terminal; `init --force` and `new --force` overwrite only what they were asked to. `-` arguments read piped stdin and refuse a terminal (`read_stdin`). Deliberate waits: `login --wait` and `mcp`.
 - Offline commands must not import litellm or httpx (`test_offline_commands_do_not_import_heavy_or_network_modules`).
 - Never put prompt text in `prompts.lock` or in anything sent to AgentSkillsPro.
 - `tests/vectors/lock_hash.json` is frozen: the AgentSkillsPro API checks the same vectors. Add cases; never change existing ones.

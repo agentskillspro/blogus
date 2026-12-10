@@ -43,11 +43,14 @@ question: did any prompt this repo ships change without review?
   per project (`.blogus/config.yaml`), per environment (`BLOGUS_MODEL`,
   `BLOGUS_JUDGE_MODEL`) and per call. `.blogus/config.yaml` is now read.
 - Model calls need the `blogus[llm]` extra and check the provider's API key
-  before sending anything. Every other command is offline and starts fast.
+  before sending anything. `login`, `whoami`, `push` and `verify --against cloud`
+  talk to AgentSkillsPro; every other command is offline and starts fast.
 - Logs go to stderr. Python 3.11+.
 - Code detection matches real SDK call shapes only: no more false positives
   from `objects.create(...)` or any function named `completion`; each JS call
-  is reported once.
+  is reported once, and call-like text in comments and strings is ignored. A
+  call's hash covers every prompt-bearing argument as structured data, with
+  constants resolved by scope.
 
 ### Removed
 

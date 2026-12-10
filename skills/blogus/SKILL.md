@@ -5,7 +5,7 @@ description: Track the prompts a repo ships (.prompt files, SKILL.md skills, CLA
 
 # blogus
 
-blogus finds every prompt in a repo, records a hash of each in
+blogus finds the prompts in a repo, records a hash of each in
 `.blogus/prompts.lock`, and reports anything that changed since. Run it
 with your shell. If `blogus` isn't installed, use `uvx blogus` in its place.
 
@@ -13,12 +13,13 @@ with your shell. If `blogus` isn't installed, use `uvx blogus` in its place.
 
 - Add `--json` when you will read the output. stdout is one JSON object:
   `{"ok", "data", "findings": [{"code","severity","path","message","next"}], "error", "next"}`.
-- Exit codes: `0` ok, `1` findings to act on (a changed prompt, a broken
-  file), `2` blogus could not run (the `error` object says why and `next`
-  says what to run). Exit 1 is a result, not a crash.
-- Every command except `exec`, `compare`, `analyze`, `test`, `push` and
-  `login` is offline. Those send prompts to a model provider or to
-  AgentSkillsPro: ask the user before running them.
+- Exit codes: `0` ok, `1` error findings to act on (a changed prompt, a
+  broken file; warnings alone exit 0), `2` blogus could not run (the `error`
+  object says why and `next` says what to run). Exit 1 is a result, not a crash.
+- `exec`, `compare`, `analyze` and `test` send the prompt to a model provider
+  (and cost money); `login`, `whoami`, `push` and `verify --against cloud`
+  talk to AgentSkillsPro (push uploads hashes and paths, never prompt text).
+  Ask the user before running any of them. Everything else is offline.
 - `blogus lock` approves the current prompts. Only run it after the user has
   seen what changed and agreed. Never lock to make CI pass on its own.
 - Show the user the command you ran and the lines that matter.
@@ -32,7 +33,8 @@ blogus scan --json       # every prompt with its kind, path and sha256
 
 Kinds: `prompt-file` (.prompt), `skill` (a SKILL.md directory, hashed with its
 reference files), `agent-instructions` (CLAUDE.md, AGENTS.md, Cursor/Copilot
-rules), `code` (an LLM API call; id `path#function`).
+rules), `code` (an LLM API call; id `path#<marker name, else function, else api>`, with
+`-2`, `-3` for repeats).
 
 ## Protect them
 
@@ -54,7 +56,8 @@ blogus diff <id> --json  # one prompt or skill
 For a skill, `files.changed` names the exact files inside the skill. Summarize
 each change for the user in a sentence. If they confirm the changes are
 intended, run `blogus lock` and commit `.blogus/prompts.lock`. If not, restore
-the file (`git checkout -- <path>`) and run `blogus verify` again.
+the changed files (for a skill, the paths in `files.changed`, relative to the
+skill directory) with `git checkout -- <file>`, and run `blogus verify` again.
 
 ## Add it to CI
 

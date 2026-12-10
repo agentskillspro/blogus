@@ -3,7 +3,7 @@
     "AGENTS.md": {
       "kind": "agent-instructions",
       "path": "AGENTS.md",
-      "sha256": "253c58b61ffbcd9501f509d837858fb6527d2048853ed0baf2e49ff3d0a1a9d3",
+      "sha256": "6a9ac7679ac92bdabb6a6c4faaefb380e67a9ef109e8d8e21a30a167c1515778",
       "tool": "generic"
     },
     "blogus/infrastructure/llm/runner.py#chat": {
@@ -37,12 +37,12 @@
     },
     "skills/blogus/SKILL.md": {
       "files": {
-        "SKILL.md": "5b16f5bc3f53e700a07087761c45269e2bbce2042cb7e18c1c83aa76b2d666ee"
+        "SKILL.md": "6c1988b4f11c0ff273ba68bf6d9c481ff08d903b33d67edd00c72a5b4396a039"
       },
       "kind": "skill",
       "name": "blogus",
       "path": "skills/blogus/SKILL.md",
-      "sha256": "16025c271c44664adf10c706400e097c87f7b0382d1e2a26899e9b6fe667ffda"
+      "sha256": "22a3bb777c84c38106fa06f13d4edb55cc6c33d717b57a28a7cdb9a3a85f56e2"
     }
   },
   "generator": "blogus/0.4.0",

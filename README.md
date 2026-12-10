@@ -8,7 +8,7 @@
 
 Prompts are code that nobody reviews. A one-line edit to a system prompt, a
 SKILL.md reference file or AGENTS.md changes what your product does, and it
-slips through review because it looks like docs. blogus finds every prompt a
+slips through review because it looks like docs. blogus finds the prompts a
 repo ships, locks a hash of each, and fails CI when one changes without
 someone signing off.
 
@@ -44,14 +44,14 @@ Python 3.11+. Commands that call a model (`exec`, `compare`, `analyze`,
 blogus scan
 ```
 
-You get every prompt, wherever it lives, with a content hash:
+You get each prompt blogus recognises, wherever it lives, with a content hash:
 
 - `.prompt` files (YAML front matter plus a `{{variable}}` template)
 - **Agent skills**: every `SKILL.md` directory, hashed together with its reference files and scripts
 - **Agent instructions**: `CLAUDE.md`, `AGENTS.md`, `.cursor/rules`, `.github/copilot-instructions.md`, and more
-- **LLM calls in code**: OpenAI, Anthropic and LiteLLM calls in Python; OpenAI, Anthropic, Vercel AI SDK and LangChain calls in JS/TS. Each with the prompt it sends (constants like `SYSTEM_PROMPT` are resolved)
+- **LLM calls in code**: OpenAI, Anthropic and LiteLLM calls in Python; OpenAI, Anthropic, Vercel AI SDK and LangChain calls in JS/TS. The hash covers every argument that carries the prompt (messages, system, input, ...); string constants in the same file, like `SYSTEM_PROMPT`, are followed. Prompts assembled at runtime from other modules are not, so for those use `.prompt` files and `load_prompt`.
 
-`.gitignore` is respected; `node_modules` and virtualenvs are never read.
+In a git repo `.gitignore` is respected. `node_modules`, `.venv`/`venv`, `dist`, `build` and similar folders are always skipped. See [what blogus detects](https://blogus.agentskillspro.com/docs/detection/).
 
 ### "Stop silent prompt and skill edits reaching main"
 
@@ -87,7 +87,7 @@ error  lock.changed  src/app.py
        -> blogus diff src/app.py#answer
 ```
 
-Not on GitHub? `uvx blogus verify` exits 1 on any change. There's a
+Not on GitHub? `uvx blogus verify` exits 1 on any unlocked change. There's a
 [pre-commit hook](https://blogus.agentskillspro.com/integrations/) too.
 
 ### "CI failed. What changed, exactly?"
@@ -117,8 +117,9 @@ older changes, `blogus history <name> --patch`.
 ### "Let my coding agent check prompts itself"
 
 Every command takes `--json` and prints one JSON document; exit codes are `0`
-ok, `1` something to fix, `2` couldn't run, and every error says which
-command to run next. Nothing waits for input without a terminal.
+ok, `1` errors to fix (warnings alone don't fail), `2` couldn't run, and
+errors say which command to run next. Nothing waits for input without a
+terminal.
 
 ```sh
 claude mcp add blogus -- uvx blogus mcp      # Claude Code
