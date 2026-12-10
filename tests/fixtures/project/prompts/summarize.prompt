@@ -1,0 +1,17 @@
+---
+name: summarize
+description: Summarize text for a busy reader
+variables:
+  - name: text
+    description: The text to summarize
+---
+
+<system>
+You write short, accurate summaries. Keep names, numbers and decisions.
+</system>
+
+<user>
+Summarize in three bullet points:
+
+{{text}}
+</user>

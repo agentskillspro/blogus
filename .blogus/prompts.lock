@@ -1,23 +1,25 @@
 {
-  "version": 1,
-  "prompts": {
-    "sql-generator": {
-      "version": 1,
-      "content_hash": "a5396450c45b34a5",
-      "commit_sha": "e6bb793cbc225688216fa2ce032527d86d6ad6dd",
-      "file": "prompts/sql-generator.prompt"
+  "entries": {
+    "prompts/code-review.prompt": {
+      "kind": "prompt-file",
+      "name": "code-review",
+      "path": "prompts/code-review.prompt",
+      "sha256": "f8b54f3290d994c6f743125743739b05bfc19dea2779eecd3f7870d4ae7cc47c"
     },
-    "code-review": {
-      "version": 1,
-      "content_hash": "b3be6d10cd7dbcd3",
-      "commit_sha": "e6bb793cbc225688216fa2ce032527d86d6ad6dd",
-      "file": "prompts/code-review.prompt"
+    "prompts/sql-generator.prompt": {
+      "kind": "prompt-file",
+      "name": "sql-generator",
+      "path": "prompts/sql-generator.prompt",
+      "sha256": "c50ac75c8e5c90d0ecd40ce80fe22e8215cd064a14d63bfdf20ca3694820697c"
     },
-    "summarize": {
-      "version": 1,
-      "content_hash": "e4aefaacf93cd3c2",
-      "commit_sha": "e6bb793cbc225688216fa2ce032527d86d6ad6dd",
-      "file": "prompts/summarize.prompt"
+    "prompts/summarize.prompt": {
+      "kind": "prompt-file",
+      "name": "summarize",
+      "path": "prompts/summarize.prompt",
+      "sha256": "9a2d948ded225b36051fe4c9bc9a5315bee2812cbe20aab377de67fb557e005a"
     }
-  }
+  },
+  "generator": "blogus/0.4.0",
+  "hash": "sha256",
+  "version": 2
 }

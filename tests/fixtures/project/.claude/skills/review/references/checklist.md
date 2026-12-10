@@ -1,0 +1,3 @@
+- Inputs validated at trust boundaries
+- Errors handled, not swallowed
+- New behaviour has tests

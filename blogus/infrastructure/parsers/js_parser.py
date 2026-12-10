@@ -1,393 +1,225 @@
-"""
-JavaScript/TypeScript Parser for detecting LLM API calls.
+"""Find LLM API calls in JavaScript and TypeScript source.
 
-Uses regex-based parsing to detect common patterns:
-- openai.chat.completions.create()
-- new Anthropic().messages.create()
-- Various SDK patterns for OpenAI, Anthropic, etc.
-
-Note: For more accurate parsing, consider using tree-sitter-javascript
-via py-tree-sitter in the future.
+Regex based: OpenAI and Anthropic SDK calls, the Vercel AI SDK and LangChain.
+Each call is reported once (overlapping patterns are de-duplicated by call
+position) and prompt-like constants it references are folded into its
+prompt text, so editing the constant changes the call's hash.
 """
 
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Dict, Set
-import hashlib
+
+# Most specific first: the first pattern to claim a call position wins.
+LLM_CALL_PATTERNS = [
+    (r"\bchat\.completions\.(?:create|parse)\s*\(", "openai"),
+    (r"\bresponses\.create\s*\(", "openai"),
+    (r"\bmessages\.(?:create|stream)\s*\(", "anthropic"),
+    (r"\b(?:generateText|streamText|generateObject|streamObject)\s*\(", "vercel-ai"),
+    (r"\.invoke\s*\(\s*\[", "langchain"),
+]
+
+MARKER_PATTERN = re.compile(
+    r"(?://|/\*|\*)\s*@blogus:(?P<name>[\w.-]+)(?:@v(?P<version>\d+))?(?:\s+sha256:(?P<hash>[a-f0-9]+))?",
+    re.IGNORECASE,
+)
+
+STRING_PATTERNS = [
+    r"`([^`]*)`",
+    r'"([^"\\]*(?:\\.[^"\\]*)*)"',
+    r"'([^'\\]*(?:\\.[^'\\]*)*)'",
+]
+
+PROMPT_VAR = re.compile(
+    r"(?:const|let|var)\s+(\w*(?:prompt|system|instruction|message|template)\w*)\s*(?::\s*\w+\s*)?=",
+    re.IGNORECASE,
+)
+
+FUNCTION_PATTERNS = [
+    re.compile(r"(?:async\s+)?function\s*\*?\s*(\w+)"),
+    re.compile(
+        r"(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|\w+)\s*(?::\s*[^=]+)?=>"
+    ),
+    re.compile(
+        r"^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*(\w+)\s*\([^)]*\)\s*(?::\s*[^{]+)?\{"
+    ),
+]
+
+JS_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "function"}
 
 
 @dataclass
 class JSDetectedPrompt:
-    """A prompt detected in JavaScript/TypeScript source code."""
     file_path: Path
     line_number: int
     end_line: int
     prompt_text: str
-    detection_type: str          # 'llm_call', 'marker', 'string_variable'
-    api_type: Optional[str]      # 'openai', 'anthropic', 'vercel-ai'
-    function_name: Optional[str]
-    variable_name: Optional[str]
-    linked_prompt: Optional[str]
-    version_info: Optional[str]
-    messages: List[Dict[str, str]] = field(default_factory=list)
-
-    @property
-    def content_hash(self) -> str:
-        """SHA256 hash of the prompt content."""
-        return hashlib.sha256(self.prompt_text.encode()).hexdigest()[:16]
-
-
-# Regex patterns for detecting LLM API calls in JS/TS
-LLM_CALL_PATTERNS = [
-    # OpenAI SDK
-    (r'openai\.chat\.completions\.create\s*\(', 'openai'),
-    (r'\.chat\.completions\.create\s*\(', 'openai'),
-    (r'new\s+OpenAI\s*\(', 'openai'),
-
-    # Anthropic SDK
-    (r'anthropic\.messages\.create\s*\(', 'anthropic'),
-    (r'\.messages\.create\s*\(', 'anthropic'),
-    (r'new\s+Anthropic\s*\(', 'anthropic'),
-
-    # Vercel AI SDK
-    (r'generateText\s*\(', 'vercel-ai'),
-    (r'streamText\s*\(', 'vercel-ai'),
-    (r'generateObject\s*\(', 'vercel-ai'),
-
-    # LangChain JS
-    (r'ChatOpenAI\s*\(', 'langchain'),
-    (r'ChatAnthropic\s*\(', 'langchain'),
-    (r'\.invoke\s*\(\s*\[', 'langchain'),
-
-    # Generic patterns
-    (r'messages\s*:\s*\[', 'generic'),
-    (r'system\s*:\s*[`"\']', 'generic'),
-]
-
-# Pattern for @blogus markers in JS comments
-MARKER_PATTERN = re.compile(
-    r'[@//*]+\s*@blogus:(?P<name>[\w-]+)(?:@v(?P<version>\d+))?\s*(?:sha256:(?P<hash>[a-f0-9]+))?',
-    re.IGNORECASE
-)
-
-# Pattern to extract string content (handles template literals, single/double quotes)
-STRING_PATTERNS = [
-    r'`([^`]*)`',           # Template literals
-    r'"([^"\\]*(?:\\.[^"\\]*)*)"',  # Double quotes
-    r"'([^'\\]*(?:\\.[^'\\]*)*)'",  # Single quotes
-]
-
-# Variable name patterns that suggest prompts
-PROMPT_VAR_PATTERNS = [
-    r'(?:const|let|var)\s+(\w*(?:prompt|system|instruction|message|template)\w*)\s*=',
-    r'(?:const|let|var)\s+(\w*(?:PROMPT|SYSTEM|INSTRUCTION|MESSAGE|TEMPLATE)\w*)\s*=',
-]
+    detection_type: str  # 'llm_call' or 'marker'
+    api_type: str | None
+    function_name: str | None
+    variable_name: str | None
+    linked_prompt: str | None
+    version_info: str | None
+    marker_line: int | None = None
+    messages: list[dict[str, str]] = field(default_factory=list)
 
 
 class JSPromptParser:
-    """
-    Parse JavaScript/TypeScript files to detect LLM API calls.
-
-    Uses regex-based parsing for broad compatibility.
-    """
-
     def __init__(self):
-        self.detected_prompts: List[JSDetectedPrompt] = []
-        self._current_file: Optional[Path] = None
-        self._source_lines: List[str] = []
-        self._source: str = ""
+        self.detected_prompts: list[JSDetectedPrompt] = []
+        self._current_file: Path | None = None
+        self._source = ""
+        self._source_lines: list[str] = []
+        self._vars: dict[str, str] = {}
 
-    def parse_file(self, file_path: Path) -> List[JSDetectedPrompt]:
-        """
-        Parse a JavaScript/TypeScript file and detect prompts.
-
-        Args:
-            file_path: Path to JS/TS file
-
-        Returns:
-            List of detected prompts
-        """
-        self.detected_prompts = []
-        self._current_file = file_path
-
+    def parse_file(self, file_path: Path) -> list[JSDetectedPrompt]:
         try:
-            self._source = file_path.read_text(encoding='utf-8')
-            self._source_lines = self._source.splitlines()
-        except (UnicodeDecodeError, IOError):
+            source = file_path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
             return []
+        return self.parse_string(source, file_path)
 
-        # Detect LLM API calls
-        self._scan_llm_calls()
-
-        # Detect prompt variable assignments
-        self._scan_prompt_variables()
-
-        # Scan for @blogus markers
-        self._scan_markers()
-
-        return self.detected_prompts
-
-    def parse_string(self, source: str, filename: str = "<string>") -> List[JSDetectedPrompt]:
-        """Parse JavaScript/TypeScript source from a string."""
+    def parse_string(
+        self, source: str, filename: str | Path = "<string>"
+    ) -> list[JSDetectedPrompt]:
         self.detected_prompts = []
         self._current_file = Path(filename)
         self._source = source
         self._source_lines = source.splitlines()
-
-        self._scan_llm_calls()
-        self._scan_prompt_variables()
+        self._vars = self._prompt_variables()
+        self._scan_calls()
         self._scan_markers()
-
+        self.detected_prompts.sort(key=lambda d: d.line_number)
         return self.detected_prompts
 
-    def _scan_llm_calls(self) -> None:
-        """Scan source for LLM API call patterns."""
-        for pattern, api_type in LLM_CALL_PATTERNS:
-            for match in re.finditer(pattern, self._source, re.IGNORECASE):
-                line_number = self._source[:match.start()].count('\n') + 1
+    def _line_of(self, pos: int) -> int:
+        return self._source.count("\n", 0, pos) + 1
 
-                # Try to extract the full call and its arguments
-                call_content, end_line = self._extract_call_block(match.start())
+    def _prompt_variables(self) -> dict[str, str]:
+        found = {}
+        for m in PROMPT_VAR.finditer(self._source):
+            value, _ = self._string_at(m.end())
+            if value:
+                found[m.group(1)] = value
+        return found
 
-                # Extract messages from the call
-                messages = self._extract_messages(call_content)
-                prompt_text = self._messages_to_text(messages) if messages else call_content[:200]
-
-                # Check for preceding marker
-                marker_info = self._find_preceding_marker(line_number)
-
-                detected = JSDetectedPrompt(
-                    file_path=self._current_file,
-                    line_number=line_number,
-                    end_line=end_line,
-                    prompt_text=prompt_text,
-                    detection_type='llm_call',
-                    api_type=api_type,
-                    function_name=self._find_containing_function(line_number),
-                    variable_name=None,
-                    linked_prompt=marker_info.get('name') if marker_info else None,
-                    version_info=marker_info.get('hash') if marker_info else None,
-                    messages=messages
-                )
-                self.detected_prompts.append(detected)
-
-    def _scan_prompt_variables(self) -> None:
-        """Scan for variable assignments that look like prompts."""
-        for pattern in PROMPT_VAR_PATTERNS:
-            for match in re.finditer(pattern, self._source, re.IGNORECASE):
-                var_name = match.group(1)
-                line_number = self._source[:match.start()].count('\n') + 1
-
-                # Extract the value after the =
-                value_start = match.end()
-                value_content, end_line = self._extract_string_value(value_start)
-
-                if not value_content or len(value_content) < 20:
+    def _scan_calls(self) -> None:
+        claimed: list[tuple[int, int]] = []
+        for pattern, api in LLM_CALL_PATTERNS:
+            for m in re.finditer(pattern, self._source):
+                if any(start <= m.start() <= end for start, end in claimed):
                     continue
-
-                # Check for @blogus marker
-                marker_info = self._find_preceding_marker(line_number)
-
-                detected = JSDetectedPrompt(
-                    file_path=self._current_file,
-                    line_number=line_number,
-                    end_line=end_line,
-                    prompt_text=value_content,
-                    detection_type='string_variable',
-                    api_type=None,
-                    function_name=self._find_containing_function(line_number),
-                    variable_name=var_name,
-                    linked_prompt=marker_info.get('name') if marker_info else None,
-                    version_info=marker_info.get('hash') if marker_info else None
+                content, end_pos = self._call_block(m.start())
+                claimed.append((m.start(), end_pos))
+                messages = self._messages(content)
+                text = "\n".join(f"[{x['role']}] {x['content']}" for x in messages) or content
+                used = [
+                    name for name in self._vars if re.search(rf"\b{re.escape(name)}\b", content)
+                ]
+                if used:
+                    text += "".join(f"\n[{name}] {self._vars[name]}" for name in sorted(used))
+                line = self._line_of(m.start())
+                marker = self._preceding_marker(line)
+                self.detected_prompts.append(
+                    JSDetectedPrompt(
+                        file_path=self._current_file,
+                        line_number=line,
+                        end_line=self._line_of(end_pos),
+                        prompt_text=text,
+                        detection_type="llm_call",
+                        api_type=api,
+                        function_name=self._containing_function(line),
+                        variable_name=None,
+                        linked_prompt=marker["name"] if marker else None,
+                        version_info=marker["hash"] if marker else None,
+                        marker_line=marker["line"] if marker else None,
+                        messages=messages,
+                    )
                 )
-                self.detected_prompts.append(detected)
 
     def _scan_markers(self) -> None:
-        """Scan all comments for @blogus markers."""
+        used = {d.marker_line for d in self.detected_prompts if d.marker_line}
         for i, line in enumerate(self._source_lines, 1):
-            if '//' not in line and '/*' not in line:
+            if i in used:
                 continue
+            m = MARKER_PATTERN.search(line)
+            if m:
+                self.detected_prompts.append(
+                    JSDetectedPrompt(
+                        file_path=self._current_file,
+                        line_number=i,
+                        end_line=i,
+                        prompt_text="",
+                        detection_type="marker",
+                        api_type=None,
+                        function_name=None,
+                        variable_name=None,
+                        linked_prompt=m.group("name"),
+                        version_info=m.group("hash"),
+                        marker_line=i,
+                    )
+                )
 
-            match = MARKER_PATTERN.search(line)
-            if not match:
-                continue
-
-            # Check if already associated with a detection
-            already_found = any(
-                d.linked_prompt == match.group('name') and
-                abs(d.line_number - i) <= 5
-                for d in self.detected_prompts
-            )
-
-            if already_found:
-                continue
-
-            detected = JSDetectedPrompt(
-                file_path=self._current_file,
-                line_number=i,
-                end_line=i,
-                prompt_text="",
-                detection_type='marker',
-                api_type=None,
-                function_name=None,
-                variable_name=None,
-                linked_prompt=match.group('name'),
-                version_info=match.group('hash')
-            )
-            self.detected_prompts.append(detected)
-
-    def _extract_call_block(self, start_pos: int) -> tuple:
-        """Extract the full function call including its arguments."""
-        # Find the opening parenthesis
-        paren_start = self._source.find('(', start_pos)
-        if paren_start == -1:
-            return "", self._source[:start_pos].count('\n') + 1
-
-        # Match balanced parentheses
+    def _call_block(self, start: int) -> tuple[str, int]:
+        """The call's argument list, from its "(" to the matching ")"."""
+        open_pos = self._source.find("(", start)
+        if open_pos == -1:
+            return "", start
         depth = 0
-        pos = paren_start
+        quote = None
+        pos = open_pos
         while pos < len(self._source):
-            char = self._source[pos]
-            if char == '(':
+            ch = self._source[pos]
+            if quote:
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'`":
+                quote = ch
+            elif ch == "(":
                 depth += 1
-            elif char == ')':
+            elif ch == ")":
                 depth -= 1
                 if depth == 0:
                     break
             pos += 1
+        return self._source[open_pos : pos + 1], pos
 
-        content = self._source[paren_start:pos + 1]
-        end_line = self._source[:pos].count('\n') + 1
-        return content, end_line
-
-    def _extract_string_value(self, start_pos: int) -> tuple:
-        """Extract string value starting from a position."""
-        # Look for template literal, double or single quoted string
-        remaining = self._source[start_pos:start_pos + 2000]  # Limit search
-
+    def _string_at(self, pos: int) -> tuple[str, int]:
+        rest = self._source[pos : pos + 20000]
         for pattern in STRING_PATTERNS:
-            match = re.match(r'\s*' + pattern, remaining, re.DOTALL)
-            if match:
-                content = match.group(1)
-                end_pos = start_pos + match.end()
-                end_line = self._source[:end_pos].count('\n') + 1
-                return content, end_line
+            m = re.match(r"\s*" + pattern, rest, re.DOTALL)
+            if m:
+                return m.group(1), pos + m.end()
+        return "", pos
 
-        return "", self._source[:start_pos].count('\n') + 1
-
-    def _extract_messages(self, call_content: str) -> List[Dict[str, str]]:
-        """Extract messages array from a call's arguments."""
-        messages = []
-
-        # Look for messages: [ ... ] pattern
-        messages_match = re.search(
-            r'messages\s*:\s*\[([^\]]*(?:\[[^\]]*\][^\]]*)*)\]',
-            call_content,
-            re.DOTALL
+    def _messages(self, content: str) -> list[dict[str, str]]:
+        m = re.search(r"messages\s*:\s*\[(.*)\]", content, re.DOTALL)
+        if not m:
+            return []
+        msg = re.compile(
+            r"\{\s*role\s*:\s*[\"'](\w+)[\"']\s*,\s*content\s*:\s*([`\"'])(.*?)(?<!\\)\2\s*,?\s*\}",
+            re.DOTALL,
         )
+        return [{"role": x.group(1), "content": x.group(3)} for x in msg.finditer(m.group(1))]
 
-        if not messages_match:
-            return messages
-
-        messages_content = messages_match.group(1)
-
-        # Parse individual message objects
-        msg_pattern = re.compile(
-            r'\{\s*role\s*:\s*["\'](\w+)["\']\s*,\s*content\s*:\s*([`"\'])(.+?)\2\s*\}',
-            re.DOTALL
-        )
-
-        for match in msg_pattern.finditer(messages_content):
-            role = match.group(1)
-            content = match.group(3)
-            messages.append({'role': role, 'content': content})
-
-        return messages
-
-    def _messages_to_text(self, messages: List[Dict[str, str]]) -> str:
-        """Convert messages list to readable text."""
-        parts = []
-        for msg in messages:
-            role = msg.get('role', 'unknown')
-            content = msg.get('content', '')
-            parts.append(f"[{role}] {content}")
-        return '\n'.join(parts)
-
-    def _find_containing_function(self, line_number: int) -> Optional[str]:
-        """Find the function containing the given line."""
-        # Look for function declarations above the line
-        patterns = [
-            r'(?:async\s+)?function\s+(\w+)',
-            r'(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[^=])\s*=>',
-            r'(\w+)\s*:\s*(?:async\s+)?(?:function|\([^)]*\)\s*=>)',
-        ]
-
-        for i in range(line_number - 1, max(0, line_number - 50), -1):
+    def _containing_function(self, line_number: int) -> str | None:
+        for i in range(line_number - 1, max(-1, line_number - 60), -1):
             if i >= len(self._source_lines):
                 continue
             line = self._source_lines[i]
-
-            for pattern in patterns:
-                match = re.search(pattern, line)
-                if match:
-                    return match.group(1)
-
+            for pattern in FUNCTION_PATTERNS:
+                m = pattern.search(line)
+                if m and m.group(1) not in JS_KEYWORDS:
+                    return m.group(1)
         return None
 
-    def _find_preceding_marker(self, line_number: int) -> Optional[Dict[str, str]]:
-        """Find @blogus marker in comments above the given line."""
-        for i in range(max(0, line_number - 5), line_number):
-            if i >= len(self._source_lines):
-                continue
-            line = self._source_lines[i]
-            match = MARKER_PATTERN.search(line)
-            if match:
-                return {
-                    'name': match.group('name'),
-                    'version': match.group('version'),
-                    'hash': match.group('hash')
-                }
+    def _preceding_marker(self, line_number: int) -> dict | None:
+        for i in range(line_number - 2, max(-1, line_number - 7), -1):
+            if 0 <= i < len(self._source_lines):
+                m = MARKER_PATTERN.search(self._source_lines[i])
+                if m:
+                    return {"name": m.group("name"), "hash": m.group("hash"), "line": i + 1}
         return None
-
-
-def scan_js_files(directory: Path, exclude_patterns: Optional[List[str]] = None) -> List[JSDetectedPrompt]:
-    """
-    Scan all JavaScript/TypeScript files in a directory for prompts.
-
-    Args:
-        directory: Directory to scan
-        exclude_patterns: Glob patterns to exclude
-
-    Returns:
-        List of detected prompts
-    """
-    parser = JSPromptParser()
-    all_prompts = []
-
-    exclude_patterns = exclude_patterns or [
-        '**/node_modules/**',
-        '**/dist/**',
-        '**/build/**',
-        '**/.next/**',
-        '**/coverage/**'
-    ]
-    exclude_set: Set[Path] = set()
-
-    for pattern in exclude_patterns:
-        exclude_set.update(directory.glob(pattern))
-
-    # Scan .js, .ts, .jsx, .tsx files
-    extensions = ['*.js', '*.ts', '*.jsx', '*.tsx', '*.mjs', '*.mts']
-
-    for ext in extensions:
-        for js_file in directory.rglob(ext):
-            if js_file in exclude_set:
-                continue
-            if any(parent in exclude_set for parent in js_file.parents):
-                continue
-
-            prompts = parser.parse_file(js_file)
-            all_prompts.extend(prompts)
-
-    return all_prompts

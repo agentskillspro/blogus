@@ -1,483 +1,299 @@
-"""
-Python AST Parser for detecting LLM API calls.
+"""Find LLM API calls in Python source.
 
-Detects calls to:
-- openai.chat.completions.create()
-- anthropic.messages.create()
-- litellm.completion()
-- litellm.acompletion()
-- instructor.create()
-- And extracts prompt/message content
+Detects OpenAI (chat completions and responses), Anthropic (messages) and
+LiteLLM calls with Python's ast module, and extracts the prompt they send.
+Names that refer to string or list constants in the same file are resolved,
+so editing a SYSTEM_PROMPT constant changes the hash of every call using it.
 """
 
 import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Dict, Any, Set
-import hashlib
+
+# Marker comments: "@blogus:<name> sha256:<hex>" (the 0.3 "@blogus:<name>@v3" form still parses)
+MARKER_PATTERN = re.compile(
+    r"@blogus:(?P<name>[\w.-]+)(?:@v(?P<version>\d+))?(?:\s+sha256:(?P<hash>[a-f0-9]+))?",
+    re.IGNORECASE,
+)
+
+PLACEHOLDER = re.compile(r"^\{[^{}]*\}$")
+PROMPT_KEYWORDS = ("prompt", "content", "input", "instructions", "system")
+LITELLM_FUNCS = {"completion", "acompletion", "text_completion", "atext_completion", "responses"}
 
 
 @dataclass
 class DetectedPrompt:
-    """A prompt detected in source code."""
+    """An LLM call (or a dangling marker) found in source code."""
+
     file_path: Path
     line_number: int
     end_line: int
     prompt_text: str
-    detection_type: str          # 'llm_call', 'marker', 'string_variable'
-    api_type: Optional[str]      # 'openai', 'anthropic', 'litellm', 'instructor'
-    function_name: Optional[str] # Name of containing function
-    variable_name: Optional[str] # Variable the prompt is assigned to
-    linked_prompt: Optional[str] # Reference from @blogus marker
-    version_info: Optional[str]  # Embedded version hash from marker
-    messages: List[Dict[str, str]] = field(default_factory=list)
-
-    @property
-    def content_hash(self) -> str:
-        """SHA256 hash of the prompt content."""
-        return hashlib.sha256(self.prompt_text.encode()).hexdigest()[:16]
-
-    @property
-    def short_hash(self) -> str:
-        """Short hash for display."""
-        return self.content_hash[:8]
+    detection_type: str  # 'llm_call' or 'marker'
+    api_type: str | None
+    function_name: str | None
+    variable_name: str | None
+    linked_prompt: str | None  # name from a @blogus marker
+    version_info: str | None  # hash from a @blogus marker
+    marker_line: int | None = None
+    messages: list[dict[str, str]] = field(default_factory=list)
 
 
-# Patterns for detecting LLM API calls
-LLM_CALL_PATTERNS = {
-    'openai': [
-        ('chat', 'completions', 'create'),
-        ('ChatCompletion', 'create'),
-    ],
-    'anthropic': [
-        ('messages', 'create'),
-        ('completions', 'create'),
-    ],
-    'litellm': [
-        ('completion',),
-        ('acompletion',),
-        ('text_completion',),
-    ],
-    'instructor': [
-        ('create',),
-        ('chat', 'completions', 'create'),
-    ],
-}
-
-# Comment marker pattern: @blogus:prompt-name@v1 sha256:abc123
-MARKER_PATTERN = re.compile(
-    r'@blogus:(?P<name>[\w-]+)(?:@v(?P<version>\d+))?\s*(?:sha256:(?P<hash>[a-f0-9]+))?',
-    re.IGNORECASE
-)
+def match_api(chain: list[str]) -> str | None:
+    """Which provider API a call chain like ['client','chat','completions','create'] is."""
+    low = [c.lower() for c in chain]
+    if not low:
+        return None
+    if low[0] == "litellm" and low[-1] in LITELLM_FUNCS:
+        return "litellm"
+    if low[-3:] == ["chat", "completions", "create"] or low[-3:] == [
+        "chat",
+        "completions",
+        "parse",
+    ]:
+        return "instructor" if low[0] == "instructor" else "openai"
+    if low[-2:] == ["chatcompletion", "create"] or low[-2:] == ["responses", "create"]:
+        return "openai"
+    if low[-2:] in (["messages", "create"], ["messages", "stream"]):
+        return "anthropic"
+    return None
 
 
 class PythonPromptParser:
-    """
-    Parse Python files to detect LLM API calls and prompt strings.
-
-    Uses Python's ast module for reliable parsing.
-    """
-
     def __init__(self):
-        self.detected_prompts: List[DetectedPrompt] = []
-        self._imports: Dict[str, str] = {}  # alias -> module
-        self._current_file: Optional[Path] = None
-        self._current_function: Optional[str] = None
-        self._source_lines: List[str] = []
+        self.detected_prompts: list[DetectedPrompt] = []
+        self._imports: dict[str, str] = {}
+        self._strings: dict[str, str] = {}
+        self._lists: dict[str, ast.AST] = {}
+        self._current_file: Path | None = None
+        self._source_lines: list[str] = []
 
-    def parse_file(self, file_path: Path) -> List[DetectedPrompt]:
-        """
-        Parse a Python file and detect prompts.
-
-        Args:
-            file_path: Path to Python file
-
-        Returns:
-            List of detected prompts
-        """
-        self.detected_prompts = []
-        self._current_file = file_path
-        self._imports = {}
-        self._current_function = None
-
+    def parse_file(self, file_path: Path) -> list[DetectedPrompt]:
         try:
-            source = file_path.read_text(encoding='utf-8')
-            self._source_lines = source.splitlines()
-        except (UnicodeDecodeError, IOError):
+            source = file_path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
             return []
+        return self.parse_string(source, file_path)
 
-        try:
-            tree = ast.parse(source, filename=str(file_path))
-        except SyntaxError:
-            # Fall back to regex-based detection for files with syntax errors
-            return self._regex_fallback(source)
-
-        # First pass: collect imports
-        self._collect_imports(tree)
-
-        # Second pass: find LLM calls
-        self._visit_node(tree)
-
-        # Third pass: find comment markers
-        self._scan_markers()
-
-        return self.detected_prompts
-
-    def parse_string(self, source: str, filename: str = "<string>") -> List[DetectedPrompt]:
-        """Parse Python source code from a string."""
+    def parse_string(self, source: str, filename: str | Path = "<string>") -> list[DetectedPrompt]:
         self.detected_prompts = []
         self._current_file = Path(filename)
         self._imports = {}
-        self._current_function = None
+        self._strings = {}
+        self._lists = {}
         self._source_lines = source.splitlines()
-
         try:
-            tree = ast.parse(source, filename=filename)
-        except SyntaxError:
+            tree = ast.parse(source, filename=str(filename))
+        except (SyntaxError, ValueError):
             return self._regex_fallback(source)
-
-        self._collect_imports(tree)
-        self._visit_node(tree)
+        self._collect(tree)
+        self._visit(tree, None)
         self._scan_markers()
-
         return self.detected_prompts
 
-    def _collect_imports(self, tree: ast.AST) -> None:
-        """Collect import statements to track module aliases."""
+    def _collect(self, tree: ast.AST) -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    name = alias.asname or alias.name
-                    self._imports[name] = alias.name
+                    self._imports[alias.asname or alias.name.split(".")[0]] = (
+                        alias.name if alias.asname else alias.name.split(".")[0]
+                    )
             elif isinstance(node, ast.ImportFrom):
-                module = node.module or ''
                 for alias in node.names:
-                    name = alias.asname or alias.name
-                    self._imports[name] = f"{module}.{alias.name}"
+                    self._imports[alias.asname or alias.name] = f"{node.module or ''}.{alias.name}"
+        # String and list constants, in source order so later names can use earlier ones.
+        assigns = [n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign))]
+        assigns.sort(key=lambda n: (n.lineno, n.col_offset))
+        for node in assigns:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if node.value is None or len(targets) != 1 or not isinstance(targets[0], ast.Name):
+                continue
+            name = targets[0].id
+            if isinstance(node.value, ast.List):
+                self._lists[name] = node.value
+                continue
+            text = self._string(node.value, resolve=True)
+            if text and not PLACEHOLDER.match(text):
+                self._strings[name] = text
 
-    def _visit_node(self, node: ast.AST, parent_function: Optional[str] = None) -> None:
-        """Visit AST nodes recursively."""
-        # Track current function context
+    def _visit(self, node: ast.AST, function: str | None) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            parent_function = node.name
-
-        # Check for LLM API calls
+            function = node.name
         if isinstance(node, ast.Call):
-            self._check_llm_call(node, parent_function)
-
-        # Check for prompt string assignments
-        if isinstance(node, ast.Assign):
-            self._check_prompt_assignment(node, parent_function)
-
-        # Recurse into children
+            self._check_call(node, function)
         for child in ast.iter_child_nodes(node):
-            self._visit_node(child, parent_function)
+            self._visit(child, function)
 
-    def _check_llm_call(self, node: ast.Call, function_name: Optional[str]) -> None:
-        """Check if a Call node is an LLM API call."""
-        call_chain = self._get_call_chain(node.func)
-        if not call_chain:
-            return
-
-        # Check against known patterns
-        api_type = self._match_api_pattern(call_chain)
-        if not api_type:
-            return
-
-        # Extract messages/prompt from the call
-        messages, prompt_text = self._extract_messages(node)
-        if not prompt_text and not messages:
-            return
-
-        # Get source lines for context
-        start_line = node.lineno
-        end_line = getattr(node, 'end_lineno', node.lineno)
-
-        # Check for preceding @blogus marker
-        marker_info = self._find_preceding_marker(start_line)
-
-        detected = DetectedPrompt(
-            file_path=self._current_file,
-            line_number=start_line,
-            end_line=end_line,
-            prompt_text=prompt_text or str(messages),
-            detection_type='llm_call',
-            api_type=api_type,
-            function_name=function_name,
-            variable_name=None,
-            linked_prompt=marker_info.get('name') if marker_info else None,
-            version_info=marker_info.get('hash') if marker_info else None,
-            messages=messages
-        )
-        self.detected_prompts.append(detected)
-
-    def _get_call_chain(self, node: ast.AST) -> List[str]:
-        """Extract the call chain from an AST node (e.g., ['openai', 'chat', 'completions', 'create'])."""
-        chain = []
-
+    def _chain(self, node: ast.AST) -> list[str]:
+        chain: list[str] = []
         while True:
             if isinstance(node, ast.Attribute):
                 chain.insert(0, node.attr)
                 node = node.value
             elif isinstance(node, ast.Name):
-                # Resolve import alias
-                name = node.id
-                if name in self._imports:
-                    module_parts = self._imports[name].split('.')
-                    chain = module_parts + chain
+                if node.id in self._imports:
+                    chain = self._imports[node.id].strip(".").split(".") + chain
                 else:
-                    chain.insert(0, name)
+                    chain.insert(0, node.id)
                 break
             elif isinstance(node, ast.Call):
-                # Handle chained calls like client().chat.completions.create()
                 node = node.func
             else:
                 break
-
         return chain
 
-    def _match_api_pattern(self, call_chain: List[str]) -> Optional[str]:
-        """Check if call chain matches known LLM API patterns."""
-        chain_str = '.'.join(call_chain).lower()
+    def _check_call(self, node: ast.Call, function: str | None) -> None:
+        api = match_api(self._chain(node.func))
+        if not api:
+            return
+        messages, text = self._extract(node)
+        if not text and not messages:
+            return
+        marker = self._preceding_marker(node.lineno)
+        self.detected_prompts.append(
+            DetectedPrompt(
+                file_path=self._current_file,
+                line_number=node.lineno,
+                end_line=getattr(node, "end_lineno", node.lineno),
+                prompt_text=text,
+                detection_type="llm_call",
+                api_type=api,
+                function_name=function,
+                variable_name=None,
+                linked_prompt=marker["name"] if marker else None,
+                version_info=marker["hash"] if marker else None,
+                marker_line=marker["line"] if marker else None,
+                messages=messages,
+            )
+        )
 
-        for api_type, patterns in LLM_CALL_PATTERNS.items():
-            for pattern in patterns:
-                pattern_str = '.'.join(pattern).lower()
-                if pattern_str in chain_str:
-                    return api_type
-
-        return None
-
-    def _extract_messages(self, node: ast.Call) -> tuple:
-        """Extract messages or prompt from an API call."""
-        messages = []
-        prompt_text = ""
-
-        for keyword in node.keywords:
-            if keyword.arg == 'messages':
-                messages = self._extract_messages_list(keyword.value)
-                if messages:
-                    prompt_text = self._messages_to_text(messages)
-            elif keyword.arg in ('prompt', 'content', 'input'):
-                prompt_text = self._extract_string_value(keyword.value)
-            elif keyword.arg == 'system':
-                system_text = self._extract_string_value(keyword.value)
-                if system_text:
-                    messages.append({'role': 'system', 'content': system_text})
-
-        # Also check positional arguments
-        if not messages and not prompt_text and node.args:
-            first_arg = node.args[0]
-            if isinstance(first_arg, ast.List):
-                messages = self._extract_messages_list(first_arg)
-                prompt_text = self._messages_to_text(messages)
+    def _extract(self, node: ast.Call) -> tuple[list[dict[str, str]], str]:
+        messages: list[dict[str, str]] = []
+        parts: list[str] = []
+        for kw in node.keywords:
+            if kw.arg == "messages":
+                value = kw.value
+                if isinstance(value, ast.Name) and value.id in self._lists:
+                    value = self._lists[value.id]
+                messages = self._messages(value)
+                if not messages:
+                    parts.append(f"[messages] {self._string(kw.value)}")
+            elif kw.arg in PROMPT_KEYWORDS:
+                text = self._string(kw.value)
+                if text:
+                    parts.append(f"[{kw.arg}] {text}")
+        if not messages and not parts and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.List):
+                messages = self._messages(first)
             else:
-                prompt_text = self._extract_string_value(first_arg)
+                text = self._string(first)
+                if text:
+                    parts.append(text)
+        if messages:
+            parts.append("\n".join(f"[{m['role']}] {m['content']}" for m in messages))
+        return messages, "\n".join(parts)
 
-        return messages, prompt_text
-
-    def _extract_messages_list(self, node: ast.AST) -> List[Dict[str, str]]:
-        """Extract a list of message dictionaries."""
-        messages = []
-
+    def _messages(self, node: ast.AST) -> list[dict[str, str]]:
         if not isinstance(node, ast.List):
-            return messages
-
+            return []
+        out = []
         for elem in node.elts:
             if isinstance(elem, ast.Dict):
                 msg = {}
-                for key, value in zip(elem.keys, elem.values):
-                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                        key_name = key.value
-                        if key_name in ('role', 'content'):
-                            msg[key_name] = self._extract_string_value(value)
-                if 'role' in msg and 'content' in msg:
-                    messages.append(msg)
+                for key, value in zip(elem.keys, elem.values, strict=False):
+                    if isinstance(key, ast.Constant) and key.value in ("role", "content"):
+                        msg[key.value] = self._string(value)
+                if "role" in msg and "content" in msg:
+                    out.append(msg)
+        return out
 
-        return messages
-
-    def _extract_string_value(self, node: ast.AST) -> str:
-        """Extract string value from an AST node."""
+    def _string(self, node: ast.AST, resolve: bool = True) -> str:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
-        elif isinstance(node, ast.JoinedStr):
-            # f-string - extract parts
-            parts = []
+        if isinstance(node, ast.JoinedStr):
+            out = []
             for value in node.values:
                 if isinstance(value, ast.Constant):
-                    parts.append(str(value.value))
+                    out.append(str(value.value))
                 elif isinstance(value, ast.FormattedValue):
-                    parts.append("{...}")  # Placeholder for formatted value
-            return ''.join(parts)
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            # String concatenation
-            left = self._extract_string_value(node.left)
-            right = self._extract_string_value(node.right)
-            return left + right
-        elif isinstance(node, ast.Name):
-            # Variable reference
-            return f"{{{node.id}}}"  # Mark as variable
+                    inner = value.value
+                    if resolve and isinstance(inner, ast.Name) and inner.id in self._strings:
+                        out.append(self._strings[inner.id])
+                    else:
+                        out.append("{" + ast.unparse(inner) + "}")
+            return "".join(out)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self._string(node.left, resolve) + self._string(node.right, resolve)
+        # "...".format(x=...) and similar: the template is what matters.
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("format", "strip", "dedent")
+        ):
+            return self._string(node.func.value, resolve)
+        if isinstance(node, ast.Call) and node.args and self._chain(node.func)[-1:] == ["dedent"]:
+            return self._string(node.args[0], resolve)
+        if isinstance(node, ast.Name):
+            if resolve and node.id in self._strings:
+                return self._strings[node.id]
+            return "{" + node.id + "}"
         return ""
 
-    def _messages_to_text(self, messages: List[Dict[str, str]]) -> str:
-        """Convert messages list to readable text."""
-        parts = []
-        for msg in messages:
-            role = msg.get('role', 'unknown')
-            content = msg.get('content', '')
-            parts.append(f"[{role}] {content}")
-        return '\n'.join(parts)
-
-    def _check_prompt_assignment(self, node: ast.Assign, function_name: Optional[str]) -> None:
-        """Check if an assignment is a prompt string variable."""
-        # Look for assignments like:
-        # system_prompt = "You are a helpful assistant..."
-        # PROMPT = """..."""
-
-        for target in node.targets:
-            if not isinstance(target, ast.Name):
-                continue
-
-            var_name = target.id.lower()
-            prompt_indicators = ['prompt', 'system', 'instruction', 'template', 'message']
-
-            if not any(ind in var_name for ind in prompt_indicators):
-                continue
-
-            value = self._extract_string_value(node.value)
-            if not value or len(value) < 20:  # Skip short strings
-                continue
-
-            # Check for @blogus marker
-            marker_info = self._find_preceding_marker(node.lineno)
-
-            detected = DetectedPrompt(
-                file_path=self._current_file,
-                line_number=node.lineno,
-                end_line=getattr(node, 'end_lineno', node.lineno),
-                prompt_text=value,
-                detection_type='string_variable',
-                api_type=None,
-                function_name=function_name,
-                variable_name=target.id,
-                linked_prompt=marker_info.get('name') if marker_info else None,
-                version_info=marker_info.get('hash') if marker_info else None
-            )
-            self.detected_prompts.append(detected)
-
-    def _find_preceding_marker(self, line_number: int) -> Optional[Dict[str, str]]:
-        """Find @blogus marker in comments above the given line."""
-        # Check up to 5 lines above
-        for i in range(max(0, line_number - 5), line_number):
-            if i >= len(self._source_lines):
-                continue
-            line = self._source_lines[i]
-            match = MARKER_PATTERN.search(line)
-            if match:
-                return {
-                    'name': match.group('name'),
-                    'version': match.group('version'),
-                    'hash': match.group('hash')
-                }
+    def _preceding_marker(self, line_number: int) -> dict | None:
+        for i in range(line_number - 2, max(-1, line_number - 7), -1):
+            if 0 <= i < len(self._source_lines):
+                m = MARKER_PATTERN.search(self._source_lines[i])
+                if m and "#" in self._source_lines[i]:
+                    return {"name": m.group("name"), "hash": m.group("hash"), "line": i + 1}
         return None
 
     def _scan_markers(self) -> None:
-        """Scan all comments for @blogus markers without associated code."""
+        used = {d.marker_line for d in self.detected_prompts if d.marker_line}
         for i, line in enumerate(self._source_lines, 1):
-            if '#' not in line:
+            if "#" not in line or i in used:
                 continue
-
-            match = MARKER_PATTERN.search(line)
-            if not match:
+            m = MARKER_PATTERN.search(line)
+            if not m:
                 continue
-
-            # Check if this marker was already associated with a detection
-            already_found = any(
-                d.linked_prompt == match.group('name') and
-                abs(d.line_number - i) <= 5
-                for d in self.detected_prompts
+            self.detected_prompts.append(
+                DetectedPrompt(
+                    file_path=self._current_file,
+                    line_number=i,
+                    end_line=i,
+                    prompt_text="",
+                    detection_type="marker",
+                    api_type=None,
+                    function_name=None,
+                    variable_name=None,
+                    linked_prompt=m.group("name"),
+                    version_info=m.group("hash"),
+                    marker_line=i,
+                )
             )
 
-            if already_found:
-                continue
-
-            # This is an orphan marker
-            detected = DetectedPrompt(
-                file_path=self._current_file,
-                line_number=i,
-                end_line=i,
-                prompt_text="",
-                detection_type='marker',
-                api_type=None,
-                function_name=None,
-                variable_name=None,
-                linked_prompt=match.group('name'),
-                version_info=match.group('hash')
-            )
-            self.detected_prompts.append(detected)
-
-    def _regex_fallback(self, source: str) -> List[DetectedPrompt]:
-        """Fallback to regex-based detection for files with syntax errors."""
-        prompts = []
-
-        # Pattern for simple LLM calls
-        llm_patterns = [
-            r'openai\.chat\.completions\.create',
-            r'anthropic\.messages\.create',
-            r'litellm\.completion',
-            r'litellm\.acompletion',
-        ]
-
+    def _regex_fallback(self, source: str) -> list[DetectedPrompt]:
+        """Files that don't parse still get their LLM calls reported (with no prompt)."""
+        pattern = re.compile(
+            r"(chat\.completions\.create|messages\.create|responses\.create|litellm\.a?completion)\s*\("
+        )
+        found = []
         for i, line in enumerate(source.splitlines(), 1):
-            for pattern in llm_patterns:
-                if re.search(pattern, line, re.IGNORECASE):
-                    prompts.append(DetectedPrompt(
+            m = pattern.search(line)
+            if m:
+                found.append(
+                    DetectedPrompt(
                         file_path=self._current_file,
                         line_number=i,
                         end_line=i,
-                        prompt_text=f"LLM call detected (parse error, line {i})",
-                        detection_type='llm_call',
-                        api_type='unknown',
+                        prompt_text=line.strip(),
+                        detection_type="llm_call",
+                        api_type="unknown",
                         function_name=None,
                         variable_name=None,
                         linked_prompt=None,
-                        version_info=None
-                    ))
-                    break
-
-        return prompts
-
-
-def scan_python_files(directory: Path, exclude_patterns: Optional[List[str]] = None) -> List[DetectedPrompt]:
-    """
-    Scan all Python files in a directory for prompts.
-
-    Args:
-        directory: Directory to scan
-        exclude_patterns: Glob patterns to exclude (e.g., ['**/test_*.py'])
-
-    Returns:
-        List of detected prompts
-    """
-    parser = PythonPromptParser()
-    all_prompts = []
-
-    exclude_patterns = exclude_patterns or ['**/__pycache__/**', '**/venv/**', '**/.venv/**']
-    exclude_set: Set[Path] = set()
-
-    for pattern in exclude_patterns:
-        exclude_set.update(directory.glob(pattern))
-
-    for py_file in directory.rglob('*.py'):
-        if py_file in exclude_set:
-            continue
-
-        # Skip if any parent is in exclude set
-        if any(parent in exclude_set for parent in py_file.parents):
-            continue
-
-        prompts = parser.parse_file(py_file)
-        all_prompts.extend(prompts)
-
-    return all_prompts
+                        version_info=None,
+                    )
+                )
+        return found

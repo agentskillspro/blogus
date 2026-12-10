@@ -1,0 +1,154 @@
+"""Finding prompts: files, skills, instruction files and LLM calls in code."""
+
+from pathlib import Path
+
+from blogus.domain.services.detection_engine import scan
+from blogus.infrastructure.fs.walk import list_files
+from blogus.infrastructure.parsers.instruction_files import (
+    find_skills,
+    frontmatter,
+    instruction_tool,
+)
+from blogus.infrastructure.parsers.js_parser import JSPromptParser
+from blogus.infrastructure.parsers.python_parser import PythonPromptParser, match_api
+
+
+def test_scan_finds_every_kind_and_skips_node_modules(project):
+    result = scan(project)
+    ids = [a.id for a in result.artifacts]
+    assert ids == sorted(ids)
+    assert ids == [
+        ".claude/skills/review/SKILL.md",
+        ".cursor/rules/style.mdc",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "prompts/summarize.prompt",
+        "src/app.py#answer",
+        "web/classify.ts#classify",
+    ]
+    assert not any("node_modules" in a.path for a in result.artifacts)
+
+
+def test_scan_respects_gitignore_and_config_excludes(git_project):
+    (git_project / "generated").mkdir()
+    (git_project / "generated" / "AGENTS.md").write_text("built\n")
+    (git_project / "drafts").mkdir()
+    (git_project / "drafts" / "AGENTS.md").write_text("draft\n")
+    (git_project / ".gitignore").write_text("node_modules/\ngenerated/\n")
+    ids = [a.id for a in scan(git_project, exclude=["src/"]).artifacts]
+    assert "generated/AGENTS.md" not in ids  # ignored by git
+    assert "drafts/AGENTS.md" in ids  # untracked but not ignored
+    assert "src/app.py#answer" not in ids  # excluded by config
+    assert "AGENTS.md" in ids
+
+
+def test_skill_hash_covers_reference_files(project):
+    before = {a.id: a for a in scan(project).artifacts}[".claude/skills/review/SKILL.md"]
+    assert sorted(before.files) == ["SKILL.md", "references/checklist.md"]
+    (project / ".claude/skills/review/references/checklist.md").write_text("changed\n")
+    after = {a.id: a for a in scan(project).artifacts}[".claude/skills/review/SKILL.md"]
+    assert after.sha256 != before.sha256
+    assert after.files["SKILL.md"] == before.files["SKILL.md"]
+
+
+def test_skill_name_comes_from_front_matter():
+    assert frontmatter("---\nname: x\ndescription: y\n---\nbody") == {
+        "name": "x",
+        "description": "y",
+    }
+    assert frontmatter("no front matter") is None
+    assert frontmatter("\ufeff---\r\nname: x\r\n---\r\n") == {"name": "x"}
+
+
+def test_find_skills_groups_files_and_drops_junk():
+    files = ["a/SKILL.md", "a/ref.md", "a/.DS_Store", "a/__pycache__/x.pyc", "b.md"]
+    [skill] = find_skills(files)
+    assert skill.directory == "a"
+    assert skill.files == ["SKILL.md", "ref.md"]
+
+
+def test_instruction_files_match_at_any_depth():
+    assert instruction_tool("AGENTS.md") == "generic"
+    assert instruction_tool("packages/api/AGENTS.md") == "generic"
+    assert instruction_tool("apps/web/.cursor/rules/x.mdc") == "cursor"
+    assert instruction_tool(".github/copilot-instructions.md") == "copilot"
+    assert instruction_tool(".claude/commands/deploy.md") == "claude"
+    assert instruction_tool("docs/agents.md") is None
+    assert instruction_tool("README.md") is None
+
+
+def test_walker_without_git_prunes_dependency_folders(tmp_path):
+    for rel in ["a.py", "node_modules/x/SKILL.md", ".venv/lib/x.py", "src/b.py"]:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+    assert list_files(tmp_path) == ["a.py", "src/b.py"]
+
+
+def test_python_resolves_prompt_constants():
+    src = """
+import anthropic
+SYSTEM = "Be terse."
+def reply(q):
+    return anthropic.Anthropic().messages.create(model="m", system=SYSTEM, messages=[{"role": "user", "content": q}])
+"""
+    [d] = PythonPromptParser().parse_string(src)
+    assert d.api_type == "anthropic"
+    assert d.function_name == "reply"
+    assert "Be terse." in d.prompt_text
+
+
+def test_python_ignores_lookalike_calls():
+    src = """
+from django.db import models
+User.objects.create("someone")
+get_completion("hello")
+"""
+    assert PythonPromptParser().parse_string(src) == []
+
+
+def test_python_api_matching():
+    assert match_api(["client", "chat", "completions", "create"]) == "openai"
+    assert match_api(["client", "responses", "create"]) == "openai"
+    assert match_api(["litellm", "acompletion"]) == "litellm"
+    assert match_api(["completion"]) is None
+    assert match_api(["objects", "create"]) is None
+
+
+def test_python_marker_attaches_to_the_call_below():
+    src = """
+import openai
+# @blogus:greeting sha256:0123456789abcdef
+openai.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+# @blogus:orphan sha256:0123456789abcdef
+x = 1
+"""
+    found = PythonPromptParser().parse_string(src)
+    call = next(d for d in found if d.detection_type == "llm_call")
+    assert call.linked_prompt == "greeting"
+    assert [d.linked_prompt for d in found if d.detection_type == "marker"] == ["orphan"]
+
+
+def test_js_reports_each_call_once_and_folds_in_constants(project):
+    found = JSPromptParser().parse_file(project / "web/classify.ts")
+    assert len(found) == 1
+    assert found[0].api_type == "anthropic"
+    assert "Classify the ticket" in found[0].prompt_text
+    assert found[0].function_name == "classify"
+
+
+def test_js_openai_call_not_double_counted():
+    src = "const r = await openai.chat.completions.create({ messages: [{ role: 'user', content: 'hi' }] });"
+    found = JSPromptParser().parse_string(src)
+    assert [d.api_type for d in found] == ["openai"]
+    assert found[0].messages == [{"role": "user", "content": "hi"}]
+
+
+def test_code_ids_are_unique_per_file(tmp_path):
+    (tmp_path / "x.py").write_text(
+        "import openai\n"
+        "def f():\n"
+        "    openai.chat.completions.create(messages=[{'role': 'user', 'content': 'a'}])\n"
+        "    openai.chat.completions.create(messages=[{'role': 'user', 'content': 'b'}])\n"
+    )
+    assert [a.id for a in scan(Path(tmp_path), ("code",)).artifacts] == ["x.py#f", "x.py#f-2"]

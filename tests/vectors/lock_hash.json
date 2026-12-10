@@ -1,0 +1,199 @@
+{
+  "about": "Frozen test vectors for blogus prompts.lock v2 hashing. Any implementation (the AgentSkillsPro API reimplements this in Rust) must reproduce every value. Never edit existing cases; add new ones.",
+  "canonicalization": "Bytes that decode as UTF-8 and contain no NUL are text: drop one leading UTF-8 BOM, turn CRLF and lone CR into LF, drop trailing LFs, then append one LF unless empty. Other bytes are used as-is. No Unicode normalization. sha256 is lowercase hex of SHA-256 over the canonical bytes.",
+  "tree": "A directory hashes to SHA-256 over the UTF-8 lines '<file sha256>  <relative posix path>\\n' sorted by path (byte order).",
+  "lock_json": "Canonical lock JSON: keys sorted, two-space indent, ': ' and ',' separators, non-ASCII kept as UTF-8, trailing newline. lock_sha256 is SHA-256 of those bytes.",
+  "text": [
+    {
+      "name": "plain",
+      "input_b64": "aGVsbG8K",
+      "canonical_b64": "aGVsbG8K",
+      "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    },
+    {
+      "name": "no-trailing-newline-equals-one",
+      "input_b64": "aGVsbG8=",
+      "canonical_b64": "aGVsbG8K",
+      "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    },
+    {
+      "name": "many-trailing-newlines-equal-one",
+      "input_b64": "aGVsbG8KCgo=",
+      "canonical_b64": "aGVsbG8K",
+      "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    },
+    {
+      "name": "crlf-equals-lf",
+      "input_b64": "bGluZSBvbmUNCmxpbmUgdHdvDQo=",
+      "canonical_b64": "bGluZSBvbmUKbGluZSB0d28K",
+      "sha256": "e9024f1a07d29d52ad3aa5e1a18e94db1f3a9fd32b89e39d47c472cd99071e13"
+    },
+    {
+      "name": "lone-cr-equals-lf",
+      "input_b64": "bGluZSBvbmUNbGluZSB0d28N",
+      "canonical_b64": "bGluZSBvbmUKbGluZSB0d28K",
+      "sha256": "e9024f1a07d29d52ad3aa5e1a18e94db1f3a9fd32b89e39d47c472cd99071e13"
+    },
+    {
+      "name": "bom-is-dropped",
+      "input_b64": "77u/aGVsbG8K",
+      "canonical_b64": "aGVsbG8K",
+      "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    },
+    {
+      "name": "empty",
+      "input_b64": "",
+      "canonical_b64": "",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "only-newlines-is-empty",
+      "input_b64": "Cgo=",
+      "canonical_b64": "",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "leading-and-inner-blank-lines-kept",
+      "input_b64": "CgpoZWxsbwoKICB3b3JsZCAgCg==",
+      "canonical_b64": "CgpoZWxsbwoKICB3b3JsZCAgCg==",
+      "sha256": "6ee4d02de57cafc158186c1a22e7e28f5d9c549d581448a849ea272fffee6a78"
+    },
+    {
+      "name": "unicode-nfc",
+      "input_b64": "Y2Fmw6kK",
+      "canonical_b64": "Y2Fmw6kK",
+      "sha256": "7b49b9e063bd91a4f9252b413261f5557b9c570aa61516989499f64a62dbcdd6"
+    },
+    {
+      "name": "unicode-nfd-differs",
+      "input_b64": "Y2FmZcyBCg==",
+      "canonical_b64": "Y2FmZcyBCg==",
+      "sha256": "dcc492420fc77018ce8b7eb59458568e7901e9751194f4dbe7a1044ca16ccd2e"
+    },
+    {
+      "name": "binary-with-nul-is-raw",
+      "input_b64": "AAENCgI=",
+      "canonical_b64": "AAENCgI=",
+      "sha256": "e4587d657578f45fbf3038859c5dc9d3d7c9194cf645dd5e9498d5a38e2ca82d"
+    },
+    {
+      "name": "invalid-utf8-is-raw",
+      "input_b64": "//4NCg==",
+      "canonical_b64": "//4NCg==",
+      "sha256": "b654b671a50f47eb1eaa769a849c8d2f3f622b12cb20d0bed3eae2a9c9e9ae2e"
+    }
+  ],
+  "tree_cases": [
+    {
+      "name": "skill-three-files",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "a56c8a97a131d40efaac1ca09b086e1bb512a37a09ef316baacaf0be40912661"
+        },
+        {
+          "path": "references/a.md",
+          "sha256": "06f961b802bc46ee168555f066d28f4f0e9afdf3f88174c1ee6f9de004fc30a0"
+        },
+        {
+          "path": "scripts/run.sh",
+          "sha256": "299001868fb8c02fd431c336c6d058f5558c5dff5b5af5e6fe04b870a6a9cbba"
+        }
+      ],
+      "sha256": "8c46eecb9652faa2910152d007845e2e1332238503fc8b6238f50b8b961456a8"
+    },
+    {
+      "name": "order-independent",
+      "files": [
+        {
+          "path": "scripts/run.sh",
+          "sha256": "299001868fb8c02fd431c336c6d058f5558c5dff5b5af5e6fe04b870a6a9cbba"
+        },
+        {
+          "path": "references/a.md",
+          "sha256": "06f961b802bc46ee168555f066d28f4f0e9afdf3f88174c1ee6f9de004fc30a0"
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "a56c8a97a131d40efaac1ca09b086e1bb512a37a09ef316baacaf0be40912661"
+        }
+      ],
+      "sha256": "8c46eecb9652faa2910152d007845e2e1332238503fc8b6238f50b8b961456a8"
+    },
+    {
+      "name": "single-file",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "a56c8a97a131d40efaac1ca09b086e1bb512a37a09ef316baacaf0be40912661"
+        }
+      ],
+      "sha256": "7e5dd76dcaac96ed690f5a35d087575b7bbf16231fcfd8aea4b0c656af1e3f0c"
+    }
+  ],
+  "lock_json_cases": [
+    {
+      "name": "v2-empty",
+      "lock": {
+        "entries": {},
+        "generator": "blogus/0.4.0",
+        "hash": "sha256",
+        "version": 2
+      },
+      "canonical_json_b64": "ewogICJlbnRyaWVzIjoge30sCiAgImdlbmVyYXRvciI6ICJibG9ndXMvMC40LjAiLAogICJoYXNoIjogInNoYTI1NiIsCiAgInZlcnNpb24iOiAyCn0K",
+      "sha256": "eb1785203135c017c9796faeface78b772e686e155405ce3b4137a9c8a22cd18"
+    },
+    {
+      "name": "v2-every-kind-non-ascii",
+      "lock": {
+        "entries": {
+          ".claude/skills/review/SKILL.md": {
+            "files": {
+              "SKILL.md": "a56c8a97a131d40efaac1ca09b086e1bb512a37a09ef316baacaf0be40912661",
+              "references/a.md": "06f961b802bc46ee168555f066d28f4f0e9afdf3f88174c1ee6f9de004fc30a0"
+            },
+            "kind": "skill",
+            "name": "code-review",
+            "path": ".claude/skills/review/SKILL.md",
+            "sha256": "86f9eac707cf166c962bd0753f36bffebdb29f9f12acc0aab582184147f2cc5f"
+          },
+          "AGENTS.md": {
+            "kind": "agent-instructions",
+            "path": "AGENTS.md",
+            "sha256": "ac44a12762c7417f2ee0a247618913c1448edde6193125c1d4579fd42596a9d5",
+            "tool": "generic"
+          },
+          "src/app.py#answer": {
+            "api": "openai",
+            "kind": "code",
+            "path": "src/app.py",
+            "sha256": "9e06453d0625a8cdc71408ae0c5e76a56bbe4eed42558ca6f73430f22b0de89a",
+            "span": {
+              "end_line": 14,
+              "start_line": 9
+            },
+            "symbol": "answer"
+          },
+          "prompts/café.prompt": {
+            "kind": "prompt-file",
+            "name": "café",
+            "path": "prompts/café.prompt",
+            "sha256": "73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac"
+          }
+        },
+        "generator": "blogus/0.4.0",
+        "hash": "sha256",
+        "version": 2
+      },
+      "canonical_json_b64": "ewogICJlbnRyaWVzIjogewogICAgIi5jbGF1ZGUvc2tpbGxzL3Jldmlldy9TS0lMTC5tZCI6IHsKICAgICAgImZpbGVzIjogewogICAgICAgICJTS0lMTC5tZCI6ICJhNTZjOGE5N2ExMzFkNDBlZmFhYzFjYTA5YjA4NmUxYmI1MTJhMzdhMDllZjMxNmJhYWNhZjBiZTQwOTEyNjYxIiwKICAgICAgICAicmVmZXJlbmNlcy9hLm1kIjogIjA2Zjk2MWI4MDJiYzQ2ZWUxNjg1NTVmMDY2ZDI4ZjRmMGU5YWZkZjNmODgxNzRjMWVlNmY5ZGUwMDRmYzMwYTAiCiAgICAgIH0sCiAgICAgICJraW5kIjogInNraWxsIiwKICAgICAgIm5hbWUiOiAiY29kZS1yZXZpZXciLAogICAgICAicGF0aCI6ICIuY2xhdWRlL3NraWxscy9yZXZpZXcvU0tJTEwubWQiLAogICAgICAic2hhMjU2IjogIjg2ZjllYWM3MDdjZjE2NmM5NjJiZDA3NTNmMzZiZmZlYmRiMjlmOWYxMmFjYzBhYWI1ODIxODQxNDdmMmNjNWYiCiAgICB9LAogICAgIkFHRU5UUy5tZCI6IHsKICAgICAgImtpbmQiOiAiYWdlbnQtaW5zdHJ1Y3Rpb25zIiwKICAgICAgInBhdGgiOiAiQUdFTlRTLm1kIiwKICAgICAgInNoYTI1NiI6ICJhYzQ0YTEyNzYyYzc0MTdmMmVlMGEyNDc2MTg5MTNjMTQ0OGVkZGU2MTkzMTI1YzFkNDU3OWZkNDI1OTZhOWQ1IiwKICAgICAgInRvb2wiOiAiZ2VuZXJpYyIKICAgIH0sCiAgICAicHJvbXB0cy9jYWbDqS5wcm9tcHQiOiB7CiAgICAgICJraW5kIjogInByb21wdC1maWxlIiwKICAgICAgIm5hbWUiOiAiY2Fmw6kiLAogICAgICAicGF0aCI6ICJwcm9tcHRzL2NhZsOpLnByb21wdCIsCiAgICAgICJzaGEyNTYiOiAiNzNjYjM4NThhNjg3YTg0OTRjYTMzMjMwNTMwMTYyODJmM2RhZDM5ZDQyY2Y2MmNhNGU3OWRkYTJhYWM3ZDlhYyIKICAgIH0sCiAgICAic3JjL2FwcC5weSNhbnN3ZXIiOiB7CiAgICAgICJhcGkiOiAib3BlbmFpIiwKICAgICAgImtpbmQiOiAiY29kZSIsCiAgICAgICJwYXRoIjogInNyYy9hcHAucHkiLAogICAgICAic2hhMjU2IjogIjllMDY0NTNkMDYyNWE4Y2RjNzE0MDhhZTBjNWU3NmE1NmJiZTRlZWQ0MjU1OGNhNmY3MzQzMGYyMmIwZGU4OWEiLAogICAgICAic3BhbiI6IHsKICAgICAgICAiZW5kX2xpbmUiOiAxNCwKICAgICAgICAic3RhcnRfbGluZSI6IDkKICAgICAgfSwKICAgICAgInN5bWJvbCI6ICJhbnN3ZXIiCiAgICB9CiAgfSwKICAiZ2VuZXJhdG9yIjogImJsb2d1cy8wLjQuMCIsCiAgImhhc2giOiAic2hhMjU2IiwKICAidmVyc2lvbiI6IDIKfQo=",
+      "sha256": "98811deed09d26e402f9906fc70342aaffb43b7864ea8dbf24fbf12668073e0d"
+    }
+  ],
+  "v1_compat": [
+    {
+      "name": "prompt-body",
+      "body_b64": "PHN5c3RlbT4KWW91IHdyaXRlIHNob3J0LCBhY2N1cmF0ZSBzdW1tYXJpZXMuCjwvc3lzdGVtPg==",
+      "content_hash": "3e45d3e10631d473"
+    }
+  ]
+}
