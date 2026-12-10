@@ -18,13 +18,7 @@ Run it in any repo. No account, no API key, no network:
 uvx blogus
 ```
 
-```text
-Project  ~/src/acme
-Found    1 prompt file(s), 1 skill(s), 3 instruction file(s), 2 LLM call(s) in code
-Lock     none yet: nothing is protected
-
-Next: blogus scan  |  blogus lock
-```
+![blogus in a repo: one prompt file, one skill, three instruction files and two LLM calls found, none locked yet, and the next commands to run](https://raw.githubusercontent.com/agentskillspro/blogus/main/.github/assets/status.png)
 
 ## Install
 
