@@ -142,7 +142,7 @@ messages = load_prompt("summarize", text=article, verify=True)
 ```
 
 `verify=True` raises if `prompts/summarize.prompt` doesn't match the lock, so
-a hot-fixed prompt can't reach production unreviewed.
+a prompt hot-fixed on a server without updating the lock isn't used.
 
 ### "Try a prompt on another model before switching"
 
