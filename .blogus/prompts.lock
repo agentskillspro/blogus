@@ -10,7 +10,7 @@
       "api": "litellm",
       "kind": "code",
       "path": "blogus/infrastructure/llm/runner.py",
-      "sha256": "ee6e38962b4d6152ede753b491893e910e23963905e4704d875593b57e060d28",
+      "sha256": "cdee7e47ed43b141b22055586e05a760d6fe9755a8ee59204412d093471a569e",
       "span": {
         "end_line": 73,
         "start_line": 73

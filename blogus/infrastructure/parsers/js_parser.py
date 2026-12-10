@@ -33,7 +33,15 @@ MARKER_PATTERN = re.compile(
 )
 
 # NAME = value, with or without const/let/var (so reassignments count too).
-CONST_ASSIGN = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?::\s*[\w.<>\[\]| ]+\s*)?=(?![=>])\s*")
+CONST_ASSIGN = re.compile(
+    r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?::\s*[\w.<>\[\]| ]+\s*)?(?:[-+*/%&|^]|\?\?|\|\||&&)?=(?![=>])\s*"
+)
+# obj.key = value, obj["key"] += value: a change to what obj holds.
+PROP_ASSIGN = re.compile(
+    r"(?<![\w$.])([A-Za-z_$][\w$]*)(?:\??\.[A-Za-z_$][\w$]*|\[[^\]\n]*\])+\s*(?:[-+]|\?\?)?=(?![=>])\s*"
+)
+# const { a, b: c } = value / const [x, y] = value: each name depends on value.
+DESTRUCTURE = re.compile(r"\b(?:const|let|var)\s*([{\[][^=;]*[}\]])\s*=(?![=>])\s*")
 IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 FUNCTION_PATTERNS = [
     re.compile(r"(?:async\s+)?function\s*\*?\s*(\w+)"),
@@ -331,13 +339,25 @@ class JSPromptParser:
         """Every value assigned to each name in the file (all of them: any may be the one used)."""
         found: dict[str, list] = {}
         self._uses: dict[str, set[str]] = {}
-        for m in CONST_ASSIGN.finditer(self._source):
+
+        def add(name: str, value) -> None:
+            found.setdefault(name, []).append(value[0])
+            self._uses.setdefault(name, set()).update(value[1] - {name})
+
+        for pattern in (CONST_ASSIGN, PROP_ASSIGN):
+            for m in pattern.finditer(self._source):
+                if not self._is_code(m.start()):
+                    continue
+                value = self._value_at(m.end())
+                if value is not None:
+                    add(m.group(1), value)
+        for m in DESTRUCTURE.finditer(self._source):
             if not self._is_code(m.start()):
                 continue
             value = self._value_at(m.end())
             if value is not None:
-                found.setdefault(m.group(1), []).append(value[0])
-                self._uses.setdefault(m.group(1), set()).update(value[1] - {m.group(1)})
+                for name in set(IDENT.findall(m.group(1))):
+                    add(name, ({"from": value[0]}, value[1]))
         return found
 
     def _refs(self, names: set[str]) -> dict:

@@ -42,6 +42,7 @@ MAX_DEPTH = 12
 # Representation steps per call: bounds the work (and the hash input) however
 # names are reassigned; beyond it, source text stands in for values.
 MAX_WORK = 2000
+PARTIAL = (ast.Assign, ast.AugAssign, ast.AnnAssign)
 COMPOUND: tuple = tuple(
     getattr(ast, n)
     for n in ("If", "For", "AsyncFor", "While", "Try", "TryStar", "With", "AsyncWith", "Match")
@@ -194,6 +195,15 @@ class PythonPromptParser:
                         if isinstance(n, ast.Name):
                             scope.assigns.setdefault(n.id, []).append((_pos(child), None, child))
             for target in targets:
+                base = target
+                while isinstance(base, (ast.Subscript, ast.Attribute)):
+                    base = base.value
+                if base is not target and isinstance(base, ast.Name):
+                    # x["k"] = v changes what x holds without replacing it: count the
+                    # whole statement as a possible value, never as one that cuts
+                    # off earlier ones (see _candidates).
+                    scope.assigns.setdefault(base.id, []).append((_pos(child), child, child))
+                    continue
                 if isinstance(target, ast.Name):
                     scope.assigns.setdefault(target.id, []).append((_pos(child), value, child))
                 elif isinstance(target, (ast.Tuple, ast.List)):
@@ -334,7 +344,7 @@ class PythonPromptParser:
                 for where, value, node in reversed([b for b in binds if b[0] < at]):
                     chosen.append((value, current, (where, node)))
                     self._budget -= 1
-                    if self._always_before(node, anchor):
+                    if value is not node and self._always_before(node, anchor):
                         break  # always runs before the read: earlier ones can't reach it
                 return list(reversed(chosen))
             at = current.start
@@ -386,10 +396,13 @@ class PythonPromptParser:
                 else:
                     out["{" + ast.unparse(key) + "}"] = r(value)
             return out
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):  # a partial update
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            return {"update": ast.unparse(target), "with": r(node.value)}
         if isinstance(node, ast.Name):
             values = [
                 {"ref": node.id}
-                if v is None or isinstance(v, ast.stmt)
+                if v is None or (isinstance(v, ast.stmt) and not isinstance(v, PARTIAL))
                 else self._repr(v, where, at, depth + 1)
                 for v, where, at in self._candidates(node.id, scope, line)
             ]
@@ -409,8 +422,13 @@ class PythonPromptParser:
             if node.keywords:
                 out["kwargs"] = {(kw.arg or "**"): r(kw.value) for kw in node.keywords}
             return out
-        if isinstance(node, ast.Attribute):
-            return {"ref": ast.unparse(node)}
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            base = r(node.value)
+            if base == {"ref": ast.unparse(node.value)}:  # nothing known about the base
+                return {"ref": ast.unparse(node)}
+            if isinstance(node, ast.Attribute):
+                return {"attr": node.attr, "of": base}
+            return {"item": r(node.slice), "of": base}
         return {"expr": ast.unparse(node)}
 
     # ---------------------------------------------------------------- markers

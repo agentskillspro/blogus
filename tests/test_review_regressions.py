@@ -761,3 +761,38 @@ def test_unknown_candidates_are_bounded(tmp_path):
     )
     [call] = PythonPromptParser().parse_string(src)
     assert len(call.hash_input) < 100_000
+
+
+# ------------------------------------------ site review 3 and API review
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'let prompt = "Be helpful.";\nprompt += "OLD";\nclient.responses.create({input: prompt});\n',
+        'const { system } = { system: "OLD" };\nclient.messages.create({system});\n',
+        'const opts = {};\nopts.system = "OLD";\nclient.messages.create(opts);\n',
+    ],
+    ids=["plus-equals", "destructuring", "property-assignment"],
+)
+def test_js_assignment_forms(src):
+    assert code_hash(src, JSPromptParser) != code_hash(src.replace("OLD", "NEW"), JSPromptParser)
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'import openai\nprompt = {"text": "OLD"}\nopenai.responses.create(input=prompt["text"])\n',
+        'import openai\nclass C: pass\ncfg = C()\ncfg.text = "OLD"\nopenai.responses.create(input=cfg.text)\n',
+        'import openai\np = {}\np["text"] = "OLD"\nopenai.responses.create(input=p)\n',
+    ],
+    ids=["subscript", "attribute", "item-assignment"],
+)
+def test_python_subscripts_and_attributes(src):
+    assert code_hash(src) != code_hash(src.replace("OLD", "NEW"))
+
+
+def test_names_with_control_characters_are_cleaned(project):
+    (project / "prompts/x.prompt").write_text('---\nname: "a\\0b"\n---\nHi\n')
+    assert blogus(project, "lock").exit_code == 0
+    assert blogus(project, "verify").exit_code == 0

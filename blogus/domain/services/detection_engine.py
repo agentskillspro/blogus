@@ -123,6 +123,7 @@ class ScanResult:
 def clean_name(value, fallback: str) -> str:
     """A name fit for the lock: a single line of at most 200 characters."""
     if isinstance(value, str):
+        value = "".join(ch for ch in value if ch.isprintable() or ch == " ")  # no NUL/control chars
         value = " ".join(value.split())
         if 0 < len(value) <= 200:
             return value
