@@ -39,7 +39,11 @@ jobs:
         with:
           version: source
           path: ${{ runner.temp }}/project
+      # Each step gets its own $GITHUB_STEP_SUMMARY file, so the action's
+      # summary can't be read here; re-run the same check into a known file.
       - name: The action must have failed and explained why
         run: |
           test "${{ steps.blogus.outcome }}" = "failure"
+          export GITHUB_STEP_SUMMARY="$RUNNER_TEMP/summary.md"
+          if pipx run --spec . blogus verify --path "$RUNNER_TEMP/project" --format github; then exit 1; fi
           grep -q "prompt change(s) not in prompts.lock" "$GITHUB_STEP_SUMMARY"

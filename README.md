@@ -194,5 +194,6 @@ blogus is part of [AgentSkillsPro](https://www.agentskillspro.com), alongside:
 - [pruf](https://pruf.agentskillspro.com): does my skill fire?
 - [kungfu](https://kungfu.agentskillspro.com): is my skill safe?
 - [serum](https://serum.agentskillspro.com): which model should run it?
+- [promptel](https://promptel.agentskillspro.com): can I write a prompt once and ship it anywhere?
 
 MIT licensed.
