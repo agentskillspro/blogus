@@ -77,16 +77,21 @@ def github_annotations(result: Result) -> None:
         level = {"error": "error", "warning": "warning"}.get(f.severity, "notice")
         props = []
         if f.path:
-            props.append(f"file={f.path}")
+            props.append(f"file={_escape_property(f.path)}")
         if f.line:
             props.append(f"line={f.line}")
-        props.append(f"title=blogus {f.code}")
+        props.append(f"title={_escape_property('blogus ' + f.code)}")
         message = f.message + (f" (next: {f.next})" if f.next else "")
         click.echo(f"::{level} {','.join(props)}::{_escape(message)}")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as fh:
             fh.write(markdown_summary(result))
+
+
+def _escape_property(text: str) -> str:
+    """Workflow-command property values: a file name must not end the command."""
+    return _escape(text).replace(":", "%3A").replace(",", "%2C")
 
 
 def _escape(text: str) -> str:
@@ -122,9 +127,11 @@ def read_stdin(what: str) -> str:
     from blogus.shared.exceptions import InvalidInput
 
     ctx = click.get_current_context(silent=True)
-    if ctx is not None and (ctx.find_root().obj or {}).get("no_input"):
+    flag = ctx is not None and (ctx.find_root().obj or {}).get("no_input")
+    if flag or os.environ.get("CI") or os.environ.get("BLOGUS_NO_INPUT"):
         raise InvalidInput(
-            f"--no-input forbids reading {what} from standard input; pass a file or the value instead",
+            f"{what} - would read standard input, which --no-input (or CI / BLOGUS_NO_INPUT) forbids; "
+            "pass a file path or the value instead",
             next=["drop --no-input, or use a file path"],
         )
     stream = sys.stdin
@@ -176,7 +183,12 @@ def run(name: str, render: Callable[[Result, Out], None] | None = None, fmt_opti
                 if out.json:
                     out.dump(
                         error_envelope(
-                            name, {"code": "interrupted", "message": "interrupted", "next": []}
+                            name,
+                            {
+                                "code": "interrupted",
+                                "message": "interrupted",
+                                "next": ["run it again"],
+                            },
                         )
                     )
                 else:

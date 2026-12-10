@@ -16,6 +16,12 @@ question: did any prompt this repo ships change without review?
   code, as well as `.prompt` files.
 - `blogus diff [ref]`: what changed since `prompts.lock` was last committed.
 - `blogus` with no arguments prints a status summary and what to run next.
+- **Code hashes changed.** A call's hash now covers its prompt-bearing
+  arguments as structured data (Python, names resolved conservatively) or its
+  whole normalized argument list (JS/TS). `tests/vectors/code_hash.json` pins
+  the format; a future change to it will be called out here and needs a
+  `blogus lock` after review. The lock's `generator` records which blogus
+  wrote it.
 - `--json` on every command: one envelope on stdout with stable finding codes
   and a `next` list (`--help` stays plain text; `mcp` speaks JSON-RPC). Exit
   codes: 0 ok, 1 error findings, 2 error, 130 interrupted.
@@ -25,7 +31,8 @@ question: did any prompt this repo ships change without review?
 - `verify --format github` (annotations plus job summary) and `lock --check`.
 - `blogus.load_prompt(name, verify=True, **vars)` for application code.
 - Optional AgentSkillsPro account: `login`, `logout`, `whoami`, `push` (lock
-  history: hashes and paths only) and `verify --against cloud`.
+  history: paths, hashes, names and line numbers from the lock plus repo,
+  branch and commit; never prompt text) and `verify --against cloud`.
 - `blogus config` shows each setting and where it came from.
 
 ### Changed

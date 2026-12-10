@@ -197,7 +197,11 @@ def push(cfg: Config, dry_run: bool = False) -> Result:
     # Upload what blogus derives from the files, never the editable lock text:
     # if the committed lock's entries differ from that, refuse.
     fresh = lockfile.build(scan(cfg.root, cfg.kinds, cfg.exclude).artifacts)
-    if fresh["entries"] != lk.entries:
+
+    def identity(entries: dict) -> dict:  # what was approved; spans move with unrelated edits
+        return {k: {f: v for f, v in e.items() if f != "span"} for k, e in entries.items()}
+
+    if identity(fresh["entries"]) != identity(lk.entries):
         finding = Finding(
             "push.refused",
             "error",

@@ -1,18 +1,19 @@
 # blogus
 
-**Know the moment a prompt or agent skill your product depends on changes, and stop unreviewed changes reaching main.**
+**Catch prompt and agent-skill changes in CI.**
 
 [![CI](https://github.com/agentskillspro/blogus/actions/workflows/ci.yml/badge.svg)](https://github.com/agentskillspro/blogus/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/blogus)](https://pypi.org/project/blogus/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Prompts are code that nobody reviews. A one-line edit to a system prompt, a
-SKILL.md reference file or AGENTS.md changes what your product does, and it
-slips through review because it looks like docs. blogus finds the prompts a
-repo ships, locks a hash of each, and fails CI when one changes without
-someone signing off.
+A one-line edit to a system prompt, a SKILL.md reference file or AGENTS.md
+changes what your product does, and it's easy to miss in review. blogus is an
+open-source CLI that finds the prompts a repo ships, records a hash of each in
+a lock file, and fails your CI check when one differs from the lock. Updating
+the lock is then a visible, reviewable change.
 
-Run it in any repo. No account, no API key, no network:
+Run it in any repo. No account, no API key; once uv has fetched it, it works
+offline:
 
 ```sh
 uvx blogus
@@ -43,7 +44,7 @@ You get each prompt blogus recognises, wherever it lives, with a content hash:
 - `.prompt` files (YAML front matter plus a `{{variable}}` template)
 - **Agent skills**: every `SKILL.md` directory, hashed together with its reference files and scripts
 - **Agent instructions**: `CLAUDE.md`, `AGENTS.md`, `.cursor/rules`, `.github/copilot-instructions.md`, and more
-- **LLM calls in code**: OpenAI, Anthropic and LiteLLM calls in Python; OpenAI, Anthropic, Vercel AI SDK and LangChain calls in JS/TS. In Python the hash covers every argument that carries the prompt (messages, system, input, ...), and names are followed within the file the way Python would resolve them (if a name could hold several values, all of them count); in JS/TS it covers the call's whole argument list plus the string constants it names. Prompts assembled at runtime from other modules are not, so for those use `.prompt` files and `load_prompt`.
+- **LLM calls in code**: OpenAI, Anthropic and LiteLLM calls in Python; OpenAI, Anthropic, Vercel AI SDK and LangChain calls in JS/TS. In Python the hash covers the arguments that carry the prompt (messages, system, input, instructions, tools, ...), following names in the same file conservatively (every value that can reach the call counts); in JS/TS it covers the call's whole argument list plus the values of names it uses that are assigned in the same file. Prompts built in other modules, read from config, or sent through your own wrapper functions aren't seen: keep those in `.prompt` files and use `load_prompt`. [Exact coverage and limits](https://blogus.agentskillspro.com/docs/detection/).
 
 In a git repo `.gitignore` is respected. `node_modules`, `.venv`/`venv`, `dist`, `build` and similar folders are always skipped. See [what blogus detects](https://blogus.agentskillspro.com/docs/detection/).
 
@@ -66,8 +67,10 @@ jobs:
       - uses: agentskillspro/blogus@v0
 ```
 
-A pull request that changes a prompt without updating the lock fails, with
-an annotation on each change and a job summary:
+A pull request that changes a prompt without updating the lock fails the
+check, with an annotation on each change and a job summary. To make a person
+approve prompt changes, make the check required and put
+`.blogus/prompts.lock` in `CODEOWNERS` with code-owner review required:
 
 ```text
 $ blogus verify
@@ -105,14 +108,15 @@ index da842ed..84ce03c 100644
 ```
 
 You see the change against the version that was last locked. If it's
-intended, `blogus lock` and commit: the lock file diff is the sign-off. For
+intended, `blogus lock` and commit: the lock file diff is what reviewers see. For
 older changes, `blogus history <name> --patch`.
 
 ### "Let my coding agent check prompts itself"
 
-Every command takes `--json` and prints one JSON document (only `--help` is
-plain text); exit codes are `0` ok, `1` errors to fix (warnings alone don't
-fail), `2` couldn't run, and errors name a command that helps. Nothing
+Every command takes `--json` and prints one JSON document (`--help` is plain
+text; `mcp` speaks JSON-RPC); exit codes are `0` ok, `1` errors to fix
+(warnings alone don't fail), `2` couldn't run, `130` interrupted, and errors
+name a command that helps. Nothing
 prompts without a terminal: `fix` needs `--yes`, and `-` arguments only read
 piped input.
 
@@ -126,6 +130,10 @@ and more) return the same JSON. To teach an agent the workflow, copy
 [`skills/blogus/SKILL.md`](skills/blogus/SKILL.md) into `.claude/skills/blogus/`.
 
 ### "Load prompts in my app, and refuse ones nobody locked"
+
+```sh
+uv add blogus      # in your application's environment (the CLI install doesn't make it importable)
+```
 
 ```python
 from blogus import load_prompt
@@ -151,7 +159,7 @@ environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...).
 
 ```sh
 blogus login
-blogus push                     # uploads prompts.lock: hashes and paths, never prompt text
+blogus push                     # uploads prompts.lock (paths, hashes, names, line numbers) + repo, branch, commit; never prompt text
 blogus verify --against cloud   # does this checkout match what was pushed?
 ```
 

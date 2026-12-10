@@ -575,3 +575,91 @@ def test_non_string_prompt_name_is_a_parse_error_not_a_bad_lock(project):
     assert blogus(project, "check").exit_code == 1
     assert blogus(project, "lock").exit_code == 0
     assert blogus(project, "verify").exit_code == 0
+
+
+# ----------------------------------------------------- round 3 of the review
+
+
+def test_fstring_keeps_reassigned_value():
+    src = 'import openai\nc = openai.OpenAI()\ns = "FIRST"\ns = "OLD"\nc.responses.create(input=f"Say {s}")\n'
+    assert code_hash(src) != code_hash(src.replace("OLD", "NEW"))
+    assert code_hash(src) == code_hash(src.replace("FIRST", "OTHER"))  # overwritten: can't reach
+
+
+def test_reassignment_chains_stay_small():
+    src = (
+        'import openai\nc = openai.OpenAI()\ns = "a"\n'
+        + 's += "x"\n' * 60
+        + "c.responses.create(input=s)\n"
+    )
+    [call] = PythonPromptParser().parse_string(src)
+    assert len(call.hash_input) < 1000
+
+
+def test_python_tools_are_part_of_the_prompt():
+    src = 'import openai\nopenai.responses.create(input="x", tools=[{"name": "f", "description": "OLD"}])\n'
+    assert code_hash(src) != code_hash(src.replace("OLD", "NEW"))
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'if (ready) /`/.test(value);\nclient.messages.create({system: "OLD", messages: []});\n',
+        "async function f() {\n  const r = t++ / (await client.responses.create({input: 'OLD'})).n;\n}\n",
+        "const o = `${(() => {\n  const S = `hi ${n} OLD`;\n  return client.messages.create({system: S});\n})()}`;\n",
+        'const opts = { system: "OLD", messages: [] };\nclient.messages.create(opts);\n',
+        'let p = "x";\np = "OLD";\nclient.messages.create({system: p});\n',
+    ],
+    ids=["regex-after-if", "division", "nested-template", "options-object", "reassigned"],
+)
+def test_js_lexer_misreads_never_hide_a_change(src):
+    before = code_hash(src, JSPromptParser)
+    assert len(before) == 1 and before != code_hash(src.replace("OLD", "NEW"), JSPromptParser)
+
+
+@pytest.mark.parametrize("env", ["CI", "BLOGUS_NO_INPUT"])
+def test_no_input_env_refuses_stdin_dash(project, monkeypatch, env):
+    monkeypatch.setenv(env, "1")
+    r = blogus(project, "render", "summarize", "--vars-json", "-", "--json", input='{"text": "x"}')
+    assert r.exit_code == 2
+
+
+def test_github_annotation_properties_are_escaped():
+    from blogus.application.result import Finding, Result
+    from blogus.interfaces.cli.output import github_annotations
+
+    result = Result(
+        "verify", findings=[Finding("x", "error", "m", path="a\n::add-mask::SECRET,b:c")]
+    )
+    runner = CliRunner()
+    import click
+
+    @click.command()
+    def emit():
+        github_annotations(result)
+
+    out = runner.invoke(emit).output
+    assert out.count("\n") == 1 and "::add-mask::" not in out.split("::", 2)[2].split("::")[0]
+    assert "%0A%3A%3Aadd-mask%3A%3ASECRET%2Cb%3Ac" in out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="newlines in file names are POSIX only")
+def test_lock_refuses_unsupported_names(project):
+    (project / ".claude/skills/review/extra\nrules.md").write_text("x")
+    r = blogus(project, "lock", "--json")
+    assert r.exit_code == 2
+    assert json.loads(r.stdout)["error"]["code"] == "unsupported_names"
+
+
+def test_push_allows_moved_code(git_project):
+    git(git_project, "remote", "add", "origin", "https://github.com/acme/app.git")
+    blogus(git_project, "lock")
+    app = git_project / "src/app.py"
+    app.write_text("\n" + app.read_text())
+    assert blogus(git_project, "verify").exit_code == 0
+    assert account_ops.push(ops.project(git_project), dry_run=True).exit_code == 0
+
+
+def test_fix_hint_keeps_path(project):
+    doc = json.loads(blogus(project, "fix", "--path", str(project), "--json").stdout)
+    assert all("--path" in step for step in doc["next"])

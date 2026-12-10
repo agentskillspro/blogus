@@ -32,9 +32,8 @@ MARKER_PATTERN = re.compile(
     r"@blogus:(?P<name>[\w.-]+)(?:@v(?P<version>\d+))?(?:\s+sha256:(?P<hash>[a-fA-F0-9]+))?",
 )
 
-CONST_ASSIGN = re.compile(
-    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[\w.<>\[\]| ]+\s*)?=\s*"
-)
+# NAME = value, with or without const/let/var (so reassignments count too).
+CONST_ASSIGN = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?::\s*[\w.<>\[\]| ]+\s*)?=(?![=>])\s*")
 IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 FUNCTION_PATTERNS = [
     re.compile(r"(?:async\s+)?function\s*\*?\s*(\w+)"),
@@ -114,8 +113,8 @@ REGEX_AFTER_WORDS = {
 
 
 def lex(source: str) -> tuple[list[str], dict[int, int]]:
-    """Classify each character: 'c' code, 's' string or template text, 'r' regex
-    literal, 'm' comment. Also returns {start: end} for every top-level template
+    """Classify each character: 'c' code, 'q' quoted string, 's' template text,
+    'r' regex literal, 'm' comment. Also returns {start: end} for every top-level template
     literal (end exclusive), so its full text, ${...} included, can be read."""
     kinds = ["c"] * len(source)
     templates: dict[int, int] = {}
@@ -179,7 +178,7 @@ def lex(source: str) -> tuple[list[str], dict[int, int]]:
             while j < n and source[j] != ch and source[j] != "\n":
                 j += 2 if source[j] == "\\" else 1
             j = min(j + 1, n)
-            kinds[i:j] = ["s"] * (j - i)
+            kinds[i:j] = ["q"] * (j - i)
             i, last_sig = j, ")"
             continue
         if ch == "`" or (ch == "}" and stack and stack[-1][0] == 0):
@@ -188,8 +187,8 @@ def lex(source: str) -> tuple[list[str], dict[int, int]]:
             kinds[i:j] = ["s"] * (j - i)
             if source[j - 2 : j] == "${" and j <= n and source[j - 1] == "{":
                 stack.append([0, opening])
-            elif not stack:
-                templates[opening] = j  # a whole top-level template literal
+            else:
+                templates[opening] = j  # a whole template literal, nested or not
             i, last_sig = j, ")"
             continue
         if stack:
@@ -258,21 +257,37 @@ class JSPromptParser:
         """The string/template literal starting at `pos` (after spaces), unquoted."""
         while pos < len(self._source) and self._source[pos] in " \t\r\n":
             pos += 1
-        if pos >= len(self._source) or self._source[pos] not in "\"'`" or self._kinds[pos] != "s":
+        if (
+            pos >= len(self._source)
+            or self._source[pos] not in "\"'`"
+            or self._kinds[pos] not in "qs"
+        ):
             return None
         if pos in self._templates:  # the whole template, ${...} expressions included
             return self._source[pos + 1 : self._templates[pos] - 1]
-        end = pos
-        while end < len(self._kinds) and self._kinds[end] == "s":
+        end, kind = pos, self._kinds[pos]
+        while end < len(self._kinds) and self._kinds[end] == kind:
             end += 1
         return self._source[pos + 1 : end - 1]
 
+    def _value_at(self, pos: int) -> str | None:
+        """A string literal's text, or an object/array literal's normalized source."""
+        text = self._string_literal_at(pos)
+        if text is not None:
+            return text
+        while pos < len(self._source) and self._source[pos] in " \t\r\n":
+            pos += 1
+        if pos < len(self._source) and self._source[pos] in "{[" and self._kinds[pos] == "c":
+            return self._normalized(pos, self._call_end(pos))
+        return None
+
     def _string_constants(self) -> dict[str, list[str]]:
+        """Every value assigned to each name in the file (all of them: any may be the one used)."""
         found: dict[str, list[str]] = {}
         for m in CONST_ASSIGN.finditer(self._source):
             if not self._is_code(m.start()):
                 continue
-            value = self._string_literal_at(m.end())
+            value = self._value_at(m.end())
             if value is not None:
                 found.setdefault(m.group(1), []).append(value)
         return found
@@ -297,9 +312,13 @@ class JSPromptParser:
         return "".join(out)
 
     def _call_end(self, open_pos: int) -> int:
+        """Index after the bracket matching the one at open_pos."""
+        # If the lexer misread what surrounds this call (it is a heuristic),
+        # count brackets in the raw text rather than trust its string spans.
+        trust = self._kinds[open_pos] == "c"
         depth = 0
         for i in range(open_pos, len(self._source)):
-            if self._kinds[i] != "c":
+            if trust and self._kinds[i] != "c":
                 continue
             ch = self._source[i]
             if ch in "([{":
@@ -328,7 +347,7 @@ class JSPromptParser:
         start = self._line_starts[line - 1]
         end = self._line_starts[line] - 1 if line < len(self._line_starts) else len(self._source)
         return "".join(
-            ch if self._kinds[i] == "c" else ("x" if self._kinds[i] == "s" else " ")
+            ch if self._kinds[i] == "c" else ("x" if self._kinds[i] in "qs" else " ")
             for i, ch in enumerate(self._source[start:end], start)
         )
 
@@ -338,7 +357,10 @@ class JSPromptParser:
         claimed: list[tuple[int, int]] = []
         for pattern, api in LLM_CALL_PATTERNS:
             for m in re.finditer(pattern, self._source):
-                if not self._is_code(m.start()) or any(s <= m.start() < e for s, e in claimed):
+                # Skip calls in comments and quoted strings only. Template and
+                # regex spans come from heuristics; a misread one must never
+                # hide a real call.
+                if self._kinds[m.start()] in "mq" or any(s <= m.start() < e for s, e in claimed):
                     continue
                 open_pos = self._source.index("(", m.start())
                 end = self._call_end(open_pos)

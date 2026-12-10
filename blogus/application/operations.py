@@ -88,6 +88,7 @@ def status(cfg: Config) -> Result:
         "discovery": discovery_mode(cfg.root),
         "artifacts": result.counts(),
         "lock": {"path": f"{BLOGUS_DIR}/{LOCK_FILE}", "exists": cfg.lock_path.is_file()},
+        "problems": len(result.problems),
         "drift": None,
     }
     nxt: list[str] = []
@@ -406,6 +407,14 @@ def ensure_initialized(cfg: Config) -> bool:
 def lock(cfg: Config, mode: str = "write") -> Result:
     """mode: write | dry-run | check (exit 1 if the lock would change)."""
     result = _scan(cfg, cfg.kinds)
+    unsupported = [p.path for p in result.problems if p.code == "scan.unsupported-name"]
+    if unsupported:  # locking now would approve a skill without some of its files
+        raise BlogusError(
+            f"can't lock {len(unsupported)} file(s) whose names have a newline, backslash or invalid "
+            f"UTF-8: {', '.join(repr(u) for u in unsupported[:5])}; rename them first",
+            next=[cfg.cmd("scan")],
+            code="unsupported_names",
+        )
     new = lockfile.build(result.artifacts)
     problem = lockfile.validate(new)
     if problem:  # never write a lock blogus itself would refuse to read

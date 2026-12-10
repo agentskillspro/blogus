@@ -27,9 +27,26 @@ MARKER_PATTERN = re.compile(
 )
 
 # Keyword arguments that carry prompt content.
-PROMPT_KEYWORDS = ("messages", "system", "input", "instructions", "prompt", "content", "contents")
+PROMPT_KEYWORDS = (
+    "messages",
+    "system",
+    "input",
+    "instructions",
+    "prompt",
+    "content",
+    "contents",
+    "tools",
+)
 LITELLM_FUNCS = {"completion", "acompletion", "text_completion", "atext_completion", "responses"}
 MAX_DEPTH = 12
+# Representation steps per call: bounds the work (and the hash input) however
+# names are reassigned; beyond it, source text stands in for values.
+MAX_WORK = 2000
+COMPOUND = tuple(
+    getattr(ast, n)
+    for n in ("If", "For", "AsyncFor", "While", "Try", "TryStar", "With", "AsyncWith", "Match")
+    if hasattr(ast, n)
+)
 
 
 @dataclass
@@ -78,7 +95,7 @@ class _Scope:
     def __init__(self, node: ast.AST, parent: "_Scope | None"):
         self.node = node
         self.parent = parent
-        self.assigns: dict[str, list[tuple[tuple[int, int], ast.AST | None]]] = {}
+        self.assigns: dict[str, list[tuple[tuple[int, int], ast.AST | None, ast.AST]]] = {}
         self.is_class = isinstance(node, ast.ClassDef)
 
     @property
@@ -108,6 +125,8 @@ class PythonPromptParser:
         except (SyntaxError, ValueError):
             return self._regex_fallback(source)
         self._collect_imports(tree)
+        self._parents = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+        self._compound_cache: dict[int, frozenset] = {}
         module = _Scope(tree, None)
         self._scope_of: dict[int, _Scope] = {}
         self._build_scopes(tree, module)
@@ -131,7 +150,7 @@ class PythonPromptParser:
     def _build_scopes(self, node: ast.AST, scope: _Scope) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                scope.assigns.setdefault(child.name, []).append((_pos(child), child))
+                scope.assigns.setdefault(child.name, []).append((_pos(child), child, child))
                 inner = _Scope(child, scope)
                 self._scope_of[id(child)] = inner
                 self._build_scopes(child, inner)
@@ -162,14 +181,14 @@ class PythonPromptParser:
                 ):
                     for n in ast.walk(t):
                         if isinstance(n, ast.Name):
-                            scope.assigns.setdefault(n.id, []).append((_pos(child), None))
+                            scope.assigns.setdefault(n.id, []).append((_pos(child), None, child))
             for target in targets:
                 if isinstance(target, ast.Name):
-                    scope.assigns.setdefault(target.id, []).append((_pos(child), value))
+                    scope.assigns.setdefault(target.id, []).append((_pos(child), value, child))
                 elif isinstance(target, (ast.Tuple, ast.List)):
                     for elt in ast.walk(target):  # unpacking: value unknown
                         if isinstance(elt, ast.Name):
-                            scope.assigns.setdefault(elt.id, []).append((_pos(child), None))
+                            scope.assigns.setdefault(elt.id, []).append((_pos(child), None, child))
             self._build_scopes(child, scope)
 
     # ----------------------------------------------------------------- visit
@@ -214,13 +233,16 @@ class PythonPromptParser:
         if not api:
             return
         payload: dict = {}
+        self._budget = MAX_WORK
         for kw in node.keywords:
             if kw.arg is None:
-                payload.setdefault("**", []).append(self._repr(kw.value, scope, _pos(node), 0))
+                payload.setdefault("**", []).append(
+                    self._repr(kw.value, scope, (_pos(node), node), 0)
+                )
             elif kw.arg in PROMPT_KEYWORDS:
-                payload[kw.arg] = self._repr(kw.value, scope, _pos(node), 0)
+                payload[kw.arg] = self._repr(kw.value, scope, (_pos(node), node), 0)
         if not payload and node.args:
-            payload["args"] = [self._repr(a, scope, _pos(node), 0) for a in node.args]
+            payload["args"] = [self._repr(a, scope, (_pos(node), node), 0) for a in node.args]
         if not payload:
             return
         stmt_line = stmt.lineno if stmt is not None else node.lineno
@@ -245,14 +267,30 @@ class PythonPromptParser:
 
     # -------------------------------------------------------- representation
 
-    def _candidates(self, name: str, scope: _Scope, pos: tuple[int, int]) -> list:
-        """Every value `name` may hold at `pos`, as [(value, scope, position)].
+    def _compounds(self, node: ast.AST) -> frozenset:
+        """ids of the if/for/while/try/with/match statements around `node`, up to its scope."""
+        key = id(node)
+        if key not in self._compound_cache:
+            found, cur = [], self._parents.get(id(node))
+            while cur is not None and not isinstance(
+                cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Module)
+            ):
+                if isinstance(cur, COMPOUND):
+                    found.append(id(cur))
+                cur = self._parents.get(id(cur))
+            self._compound_cache[key] = frozenset(found)
+        return self._compound_cache[key]
 
-        In the scope that reads it: each assignment before `pos` (branches and
-        loops make any of them possible). In an enclosing function or the
-        module, read later when the inner code runs: every assignment. So a
-        change to any value the call could send changes its hash.
+    def _candidates(self, name: str, scope: _Scope, ref: tuple) -> list:
+        """The values `name` may hold where it is read, as [(value, scope, ref)].
+
+        In the reading scope: walk back from the read through earlier
+        assignments and stop at the first one that always runs on the way there
+        (not inside an if/loop/try the read is outside of): Python's reaching
+        definitions, approximately. In an enclosing function or the module,
+        read later when the inner code runs: every assignment.
         """
+        pos, anchor = ref
         current: _Scope | None = scope
         at, innermost = pos, True
         while current is not None:
@@ -261,18 +299,26 @@ class PythonPromptParser:
                 continue
             binds = current.assigns.get(name)
             if binds:
-                chosen = [b for b in binds if b[0] < at] if innermost else binds
-                return [(value, current, where) for where, value in chosen]
+                if not innermost:
+                    return [(value, current, (where, node)) for where, value, node in binds]
+                chosen = []
+                reader = self._compounds(anchor)
+                for where, value, node in reversed([b for b in binds if b[0] < at]):
+                    chosen.append((value, current, (where, node)))
+                    if self._compounds(node) <= reader:
+                        break  # always runs before the read: earlier ones can't reach it
+                return list(reversed(chosen))
             at = current.start
             current = current.parent
             innermost = False
         return []
 
-    def _repr(self, node: ast.AST | None, scope: _Scope, line: tuple[int, int], depth: int):
+    def _repr(self, node: ast.AST | None, scope: _Scope, line: tuple, depth: int):
         if node is None:
             return {"expr": "?"}
-        if depth > MAX_DEPTH:
-            return {"expr": ast.unparse(node)}
+        self._budget -= 1
+        if depth > MAX_DEPTH or self._budget <= 0:
+            return {"expr": ast.unparse(node)[:2000]}
 
         def r(n):
             return self._repr(n, scope, line, depth + 1)
@@ -281,16 +327,18 @@ class PythonPromptParser:
             v = node.value
             return v if isinstance(v, (str, int, float, bool)) or v is None else repr(v)
         if isinstance(node, ast.JoinedStr):
-            parts = []
+            parts: list = []
             for value in node.values:
                 if isinstance(value, ast.Constant):
                     parts.append(str(value.value))
                 elif isinstance(value, ast.FormattedValue):
                     inner = r(value.value)
-                    parts.append(
-                        inner if isinstance(inner, str) else "{" + ast.unparse(value.value) + "}"
-                    )
-            return "".join(parts)
+                    if isinstance(inner, dict) and set(inner) == {"ref"}:
+                        inner = "{" + ast.unparse(value.value) + "}"
+                    parts.append(inner)
+            if all(isinstance(p, str) for p in parts):
+                return "".join(parts)
+            return {"fstring": parts}  # keep resolved values that aren't plain strings
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             left, right = r(node.left), r(node.right)
             if isinstance(left, str) and isinstance(right, str):

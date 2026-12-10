@@ -11,14 +11,15 @@ with your shell. If `blogus` isn't installed, use `uvx blogus` in its place.
 
 ## Ground rules
 
-- Add `--json` when you will read the output (`--help` is the only plain-text output). stdout is one JSON object:
+- Add `--json` when you will read the output (`--help` is plain text; `blogus mcp` is a JSON-RPC server). stdout is one JSON object:
   `{"ok", "data", "findings": [{"code","severity","path","message","next"}], "error", "next"}`.
 - Exit codes: `0` ok, `1` error findings to act on (a changed prompt, a
   broken file; warnings alone exit 0), `2` blogus could not run (the `error`
-  object says why and `next` says what to run). Exit 1 is a result, not a crash.
+  object says why and `next` says what to run), `130` interrupted. Exit 1 is a
+  result, not a crash. Keep `--path` on follow-up commands if you used it.
 - `exec`, `compare`, `analyze` and `test` send the prompt to a model provider
   (and cost money); `login`, `whoami`, `push` and `verify --against cloud`
-  talk to AgentSkillsPro (push uploads hashes and paths, never prompt text).
+  talk to AgentSkillsPro (push uploads paths, hashes, names and line numbers from the lock plus the repo URL, branch and commit; never prompt text).
   Ask the user before running any of them. Everything else is offline.
 - `blogus lock` approves the current prompts. Only run it after the user has
   seen what changed and agreed. Never lock to make CI pass on its own.

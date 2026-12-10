@@ -52,6 +52,8 @@ def _render_status(r, out: Out) -> None:
         f"{c['agent-instructions']} instruction file(s), {c['code']} LLM call(s) in code"
     )
     lock = d["lock"]
+    if d.get("problems"):
+        out.echo(f"Problems {d['problems']} (see blogus check)")
     if not lock["exists"]:
         out.echo("Lock     none yet: nothing is protected")
     else:
@@ -395,7 +397,7 @@ def fix_cmd(dry_run=False, yes=False, path=None, out=None):
             files = len({p["path"] for p in plan.data["planned"]})
             raise NeedsConfirmation(
                 f"fix would edit {files} file(s); pass --yes to allow it (see the plan with --dry-run)",
-                next=["blogus fix --dry-run", "blogus fix --yes"],
+                next=[cfg.cmd("fix", "--dry-run"), cfg.cmd("fix", "--yes")],
             )
         _render_fix(plan, out, err=True)
         if not click.confirm("Write these markers?", default=False, err=True):
