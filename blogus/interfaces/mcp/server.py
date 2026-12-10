@@ -148,7 +148,11 @@ class Server:
             from blogus.application import llm_ops
 
             self.handlers["blogus_exec"] = lambda a: llm_ops.exec_prompt(
-                self._cfg(a), a["name"], _str_dict(a.get("vars")), a.get("model")
+                self._cfg(a),
+                a["name"],
+                _str_dict(a.get("vars")),
+                a.get("model"),
+                notify=lambda message: print(f"blogus: {message}", file=sys.stderr, flush=True),
             )
 
     def _cfg(self, args: dict):

@@ -796,3 +796,38 @@ def test_names_with_control_characters_are_cleaned(project):
     (project / "prompts/x.prompt").write_text('---\nname: "a\\0b"\n---\nHi\n')
     assert blogus(project, "lock").exit_code == 0
     assert blogus(project, "verify").exit_code == 0
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'import openai\nprompt = "OLD"\nopenai.responses.create(input=prompt if flag else "fallback")\n',
+        'import openai\nprompt, other = "OLD", "other"\nopenai.responses.create(input=prompt)\n',
+        'import openai\ndef build():\n    return "OLD"\nopenai.responses.create(input=build())\n',
+        'import openai\np = None\nopenai.responses.create(input=p or "OLD")\n',
+    ],
+    ids=["conditional", "tuple-unpacking", "local-function", "or"],
+)
+def test_python_expressions_followed(src):
+    assert code_hash(src) != code_hash(src.replace("OLD", "NEW"))
+
+
+def test_mcp_exec_announces_the_provider(project, monkeypatch, capsys):
+    import types
+
+    async def acompletion(**kw):
+        msg = types.SimpleNamespace(content="ok")
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], usage=None)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "litellm",
+        types.SimpleNamespace(
+            acompletion=acompletion, validate_environment=lambda m: {"keys_in_environment": True}
+        ),
+    )
+    out = Server(project, allow_llm=True).call(
+        {"name": "blogus_exec", "arguments": {"name": "summarize", "vars": {"text": "x"}}}
+    )
+    assert out["isError"] is False
+    assert "sending prompt 'summarize'" in capsys.readouterr().err

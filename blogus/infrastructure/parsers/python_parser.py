@@ -207,7 +207,19 @@ class PythonPromptParser:
                 if isinstance(target, ast.Name):
                     scope.assigns.setdefault(target.id, []).append((_pos(child), value, child))
                 elif isinstance(target, (ast.Tuple, ast.List)):
-                    for elt in ast.walk(target):  # unpacking: value unknown
+                    paired = (
+                        isinstance(value, (ast.Tuple, ast.List))
+                        and len(value.elts) == len(target.elts)
+                        and not any(isinstance(e, ast.Starred) for e in target.elts)
+                    )
+                    if paired:  # a, b = "x", "y": each name gets its own value
+                        for elt, val in zip(target.elts, value.elts, strict=True):
+                            if isinstance(elt, ast.Name):
+                                scope.assigns.setdefault(elt.id, []).append(
+                                    (_pos(child), val, child)
+                                )
+                        continue
+                    for elt in ast.walk(target):  # unpacking from something else: value unknown
                         if isinstance(elt, ast.Name):
                             scope.assigns.setdefault(elt.id, []).append((_pos(child), None, child))
             self._build_scopes(child, scope)
@@ -256,6 +268,7 @@ class PythonPromptParser:
         payload: dict = {}
         self._budget = MAX_WORK
         self._incomplete = False
+        self._following: set[int] = set()  # functions being followed (no recursion)
         for kw in node.keywords:
             if kw.arg is None:
                 payload.setdefault("**", []).append(
@@ -352,6 +365,25 @@ class PythonPromptParser:
             innermost = False
         return []
 
+    def _returns(self, name: str, scope: _Scope, ref: tuple, depth: int) -> list:
+        """What a same-file function called `name` returns, represented."""
+        out = []
+        for value, _where, _ref in self._candidates(name, scope, ref):
+            if (
+                not isinstance(value, (ast.FunctionDef, ast.AsyncFunctionDef))
+                or id(value) in self._following
+            ):
+                continue
+            inner = self._scope_of.get(id(value))
+            self._following.add(id(value))
+            try:
+                for ret in _own_returns(value):
+                    if ret.value is not None:
+                        out.append(self._repr(ret.value, inner, (_pos(ret), ret), depth + 1))
+            finally:
+                self._following.discard(id(value))
+        return out
+
     def _repr(self, node: ast.AST | None, scope: _Scope, line: tuple, depth: int):
         if node is None:
             return {"expr": "?"}
@@ -421,7 +453,15 @@ class PythonPromptParser:
                 out["args"] = [r(a) for a in node.args]
             if node.keywords:
                 out["kwargs"] = {(kw.arg or "**"): r(kw.value) for kw in node.keywords}
+            if isinstance(node.func, ast.Name):  # a function in this file: what it returns counts
+                returns = self._returns(node.func.id, scope, line, depth)
+                if returns:
+                    out["returns"] = returns
             return out
+        if isinstance(node, ast.IfExp):
+            return {"if": r(node.test), "then": r(node.body), "else": r(node.orelse)}
+        if isinstance(node, ast.BoolOp):
+            return {type(node.op).__name__.lower(): [r(v) for v in node.values]}
         if isinstance(node, (ast.Attribute, ast.Subscript)):
             base = r(node.value)
             if base == {"ref": ast.unparse(node.value)}:  # nothing known about the base
@@ -497,6 +537,19 @@ class PythonPromptParser:
                     )
                 )
         return found
+
+
+def _own_returns(fn: ast.AST) -> list[ast.Return]:
+    """Return statements of `fn` itself, not of functions or lambdas nested in it."""
+    found, todo = [], list(ast.iter_child_nodes(fn))
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(n, ast.Return):
+            found.append(n)
+        todo.extend(ast.iter_child_nodes(n))
+    return sorted(found, key=_pos)
 
 
 def _pos(node: ast.AST) -> tuple[int, int]:
