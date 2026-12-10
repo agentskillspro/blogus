@@ -1,4 +1,4 @@
-name: blogus
+name: blogus verify
 description: Fail the pull request when a prompt, agent skill or AGENTS.md changes without updating prompts.lock. Annotates each change.
 author: AgentSkillsPro
 branding:
@@ -29,7 +29,7 @@ runs:
   using: composite
   steps:
     - name: Set up uv
-      uses: astral-sh/setup-uv@v6
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
     - name: Verify prompts
       shell: bash

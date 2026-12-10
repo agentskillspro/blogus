@@ -14,7 +14,7 @@ jobs:
   passes-when-locked:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Lock the sample project
         run: |
           cp -r tests/fixtures/project "$RUNNER_TEMP/project"
@@ -27,7 +27,7 @@ jobs:
   fails-when-a-skill-changes:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Lock, then edit a skill
         run: |
           cp -r tests/fixtures/project "$RUNNER_TEMP/project"
