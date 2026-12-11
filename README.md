@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/agentskillspro/blogus/actions/workflows/ci.yml/badge.svg)](https://github.com/agentskillspro/blogus/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/blogus)](https://pypi.org/project/blogus/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/agentskillspro/blogus/blob/main/LICENSE)
 
 A one-line edit to a system prompt, a SKILL.md reference file or AGENTS.md
 changes what your product does, and it's easy to miss in review. blogus is an
@@ -24,8 +24,11 @@ uvx blogus
 ## Install
 
 ```sh
-uvx blogus                 # run without installing
-uv tool install blogus     # or: pipx install blogus / pip install blogus
+uvx blogus                                # run without installing
+uv tool install blogus                    # or: pipx install blogus / pip install blogus
+brew install agentskillspro/tap/blogus    # Homebrew, macOS and Linux
+yay -S blogus                             # Arch Linux, from the AUR
+docker run --rm -v "$PWD:/repo" ghcr.io/agentskillspro/blogus verify
 ```
 
 Python 3.11+. Commands that call a model (`exec`, `compare`, `analyze`,
@@ -127,7 +130,7 @@ codex mcp add blogus -- uvx blogus mcp       # Codex
 
 The MCP tools (`blogus_status`, `blogus_verify`, `blogus_diff`, `blogus_lock`
 and more) return the same JSON. To teach an agent the workflow, copy
-[`skills/blogus/SKILL.md`](skills/blogus/SKILL.md) into `.claude/skills/blogus/`.
+[`skills/blogus/SKILL.md`](https://github.com/agentskillspro/blogus/blob/main/skills/blogus/SKILL.md) into `.claude/skills/blogus/`.
 
 ### "Load prompts in my app, and refuse ones nobody locked"
 
@@ -184,8 +187,8 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
-See [AGENTS.md](AGENTS.md) for the layout and the rules that keep blogus
-usable by agents, and [CONTRIBUTING.md](CONTRIBUTING.md).
+See [AGENTS.md](https://github.com/agentskillspro/blogus/blob/main/AGENTS.md) for the layout and the rules that keep blogus
+usable by agents, and [CONTRIBUTING.md](https://github.com/agentskillspro/blogus/blob/main/CONTRIBUTING.md).
 
 ---
 

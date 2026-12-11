@@ -1,8 +1,24 @@
 name: Release
 
+# Push a vX.Y.Z tag on main to publish blogus: PyPI (uvx, pipx, pip), the
+# GitHub Release (and the action's major tag), ghcr.io, the Homebrew tap, the
+# AUR and conda-forge. Re-running is safe: published versions are skipped.
+#
+# Run it by hand (workflow_dispatch) for a dry run: the wheel and sdist are
+# built and tested, the Homebrew formula, PKGBUILD and conda recipe are
+# rendered from them and test-installed (see the manifests artifact), the
+# container image is built and run, and nothing is published.
+#
+# Secrets (each job warns and skips without its own): PyPI uses trusted
+# publishing (environment "pypi"); PACKAGE_REPOS_TOKEN updates
+# agentskillspro/homebrew-tap; AUR_SSH_PRIVATE_KEY pushes to the AUR;
+# CONDA_FORGE_TOKEN opens the first conda-forge/staged-recipes pull request.
+# See CONTRIBUTING.md, Releasing.
+
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -10,16 +26,31 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      # "true" only for a pushed tag; a manual run is a dry run.
+      publish: ${{ steps.v.outputs.publish }}
+      # A full release, not a pre-release like 0.5.0rc1.
+      stable: ${{ steps.v.outputs.stable }}
     steps:
       - uses: actions/checkout@v7
-      - name: Tag, package version and action default agree
+      - id: v
+        name: Tag, package version, action default and CHANGELOG agree
         run: |
-          tag="${GITHUB_REF_NAME#v}"
           pkg=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' blogus/__init__.py)
           action=$(awk '/^  version:/{f=1} f && /default:/{gsub(/[" ]/,"",$2); print $2; exit}' action.yml)
-          echo "tag=$tag package=$pkg action=$action"
-          test "$tag" = "$pkg" && test "$pkg" = "$action"
+          echo "package=$pkg action=$action ref=$GITHUB_REF_NAME"
+          test "$pkg" = "$action"
           grep -q "^## \[$pkg\]" CHANGELOG.md
+          publish=false
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "${GITHUB_REF_NAME#v}" = "$pkg"
+            grep -Eq "^## \[$pkg\] - [0-9]{4}-[0-9]{2}-[0-9]{2}" CHANGELOG.md \
+              || { echo "::error::date the CHANGELOG.md section for $pkg before tagging"; exit 1; }
+            publish=true
+          fi
+          case "$pkg" in *[a-z]*) stable=false ;; *) stable=true ;; esac
+          { echo "version=$pkg"; echo "publish=$publish"; echo "stable=$stable"; } >> "$GITHUB_OUTPUT"
 
   build:
     needs: preflight
@@ -29,51 +60,317 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked && uv run pytest
       - run: uv build
+      - run: uvx twine check --strict dist/*
       - name: Smoke-test the wheel
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           uv venv /tmp/smoke
           uv pip install --python /tmp/smoke/bin/python dist/*.whl
-          /tmp/smoke/bin/blogus --version | grep -q "${GITHUB_REF_NAME#v}"
+          /tmp/smoke/bin/blogus --version | grep -q "$VERSION"
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
             | /tmp/smoke/bin/blogus mcp | grep -q '"serverInfo"'
+      - name: Render the Homebrew formula, PKGBUILD and conda recipe
+        run: uv run --no-sync python packaging/render.py dist manifests
       - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifests
+          path: manifests/
+
+  # ------------------------------------------------- test-install everywhere
+
+  test-homebrew:
+    needs: [preflight, build]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist }
+      - uses: actions/download-artifact@v4
+        with: { name: manifests, path: manifests }
+      - name: Install the formula from a local tap, built from source
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew tap-new --no-git agentskillspro/local
+          formula="$(brew --repository agentskillspro/local)/Formula/blogus.rb"
+          # Same sdist, same sha256: it isn't on PyPI yet in a dry run.
+          sed "s#^  url \"https://files.pythonhosted.org/packages/source/.*\"#  url \"file://$PWD/$(ls dist/blogus-*.tar.gz)\"#" \
+            manifests/homebrew/Formula/blogus.rb > "$formula"
+          brew install --build-from-source agentskillspro/local/blogus
+          brew test agentskillspro/local/blogus
+          blogus --version
+          brew audit --strict agentskillspro/local/blogus
+
+  test-aur:
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git namcap
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist }
+      - uses: actions/download-artifact@v4
+        with: { name: manifests, path: manifests }
+      - name: makepkg, install, run
+        run: |
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+          mkdir /home/builder/pkg
+          # makepkg uses a source file that is already there (same sha256).
+          cp manifests/aur/PKGBUILD dist/blogus-*.tar.gz /home/builder/pkg/
+          chown -R builder /home/builder/pkg
+          cd /home/builder/pkg
+          sudo -u builder makepkg --syncdeps --noconfirm
+          sudo -u builder makepkg --printsrcinfo | tee .SRCINFO > /dev/null
+          namcap PKGBUILD
+          pacman -U --noconfirm blogus-*.pkg.tar.zst
+          cp -r "$GITHUB_WORKSPACE/tests/fixtures/project" /tmp/project
+          blogus lock --path /tmp/project
+          blogus verify --path /tmp/project
+          mkdir -p "$GITHUB_WORKSPACE/aur" && cp PKGBUILD .SRCINFO "$GITHUB_WORKSPACE/aur/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur
+          path: aur/
+          include-hidden-files: true
+
+  test-conda:
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    container: condaforge/miniforge3:latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist }
+      - uses: actions/download-artifact@v4
+        with: { name: manifests, path: manifests }
+      - name: Build and test the recipe with rattler-build (as conda-forge does)
+        run: |
+          conda install -y -q -c conda-forge rattler-build
+          mkdir -p recipe
+          sed "s#^  url: https://pypi.org/packages/source/.*#  url: file://$PWD/$(ls dist/blogus-*.tar.gz)#" \
+            manifests/conda-forge/recipes/blogus/recipe.yaml > recipe/recipe.yaml
+          rattler-build build --recipe recipe/recipe.yaml -c conda-forge --output-dir out
+
+  test-docker:
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist }
+      - name: Build the image and run it on the sample project
+        run: |
+          docker build -f packaging/Dockerfile --build-arg VERSION=${{ needs.preflight.outputs.version }} -t blogus:test dist
+          cp -r tests/fixtures/project /tmp/project
+          docker run --rm -u "$(id -u):$(id -g)" -v /tmp/project:/repo blogus:test lock
+          docker run --rm -v /tmp/project:/repo blogus:test verify
+          echo "- edited" >> /tmp/project/AGENTS.md
+          if docker run --rm -v /tmp/project:/repo blogus:test verify; then exit 1; fi
+
+  # ------------------------------------------------------------- publish
 
   pypi:
-    needs: build
+    needs: [preflight, build, test-homebrew, test-aur, test-conda, test-docker]
+    if: needs.preflight.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write  # PyPI trusted publishing
     steps:
       - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist/
+        with: { name: dist, path: dist }
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+      - name: PyPI serves the sdist the manifests were rendered from
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          want=$(sha256sum dist/blogus-*.tar.gz | cut -d' ' -f1)
+          for _ in $(seq 1 30); do
+            got=$(curl -fsL "https://pypi.org/pypi/blogus/$VERSION/json" \
+              | python3 -c 'import json,sys; print(next(u["digests"]["sha256"] for u in json.load(sys.stdin)["urls"] if u["packagetype"]=="sdist"))' || true)
+            [ -n "$got" ] && break
+            sleep 10
+          done
+          echo "built $want, PyPI $got"
+          test "$want" = "$got"
 
   github-release:
-    needs: pypi
+    needs: [preflight, pypi]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist/
+        with: { name: dist, path: dist }
       - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          v="${GITHUB_REF_NAME#v}"
-          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ && f {exit} f' CHANGELOG.md > notes.md
+          awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ && f {exit} f' CHANGELOG.md > notes.md
       - name: Create the release and move the major tag
         env:
           GH_TOKEN: ${{ github.token }}
+          STABLE: ${{ needs.preflight.outputs.stable }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --notes-file notes.md
-          major="v$(echo "${GITHUB_REF_NAME#v}" | cut -d. -f1)"
-          git tag -f "$major" "$GITHUB_REF_NAME"
-          git push -f origin "$major"
+          flags=()
+          [ "$STABLE" = true ] || flags+=(--prerelease)
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" dist/* --notes-file notes.md "${flags[@]}"
+          if [ "$STABLE" = true ]; then
+            major="v$(echo "${GITHUB_REF_NAME#v}" | cut -d. -f1)"
+            git tag -f "$major" "$GITHUB_REF_NAME"
+            git push -f origin "refs/tags/$major"
+          fi
+
+  ghcr:
+    needs: [preflight, pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist }
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags
+        id: tags
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          STABLE: ${{ needs.preflight.outputs.stable }}
+        run: |
+          tags="ghcr.io/agentskillspro/blogus:$VERSION"
+          [ "$STABLE" = true ] && tags="$tags,ghcr.io/agentskillspro/blogus:latest"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: dist
+          file: packaging/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ needs.preflight.outputs.version }}
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+
+  homebrew:
+    needs: [preflight, pypi]
+    if: needs.preflight.outputs.stable == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: manifests, path: m }
+      - name: Commit Formula/blogus.rb to agentskillspro/homebrew-tap
+        env:
+          TOKEN: ${{ secrets.PACKAGE_REPOS_TOKEN }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::PACKAGE_REPOS_TOKEN isn't set, so the Homebrew tap wasn't updated (see CONTRIBUTING.md, Releasing)"
+            exit 0
+          fi
+          set -euo pipefail
+          git clone "https://x-access-token:$TOKEN@github.com/agentskillspro/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp m/homebrew/Formula/blogus.rb tap/Formula/blogus.rb
+          cd tap
+          if ! grep -q "tap/blogus" README.md; then
+            line='brew install agentskillspro/tap/blogus     # catch prompt and agent-skill changes in CI'
+            awk -v l="$line" '{print} /tap\/skillsdbg/ && !d {print l; d=1}' README.md > README.tmp
+            mv README.tmp README.md
+          fi
+          git config user.name "blogus release"
+          git config user.email "release@agentskillspro.com"
+          git add Formula/blogus.rb README.md
+          git diff --cached --quiet && { echo "formula already at $VERSION"; exit 0; }
+          git commit -m "blogus $VERSION"
+          git push origin HEAD
+
+  aur:
+    needs: [preflight, pypi, test-aur]
+    if: needs.preflight.outputs.stable == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: aur, path: aur }
+      - name: Push PKGBUILD and .SRCINFO to aur.archlinux.org/blogus
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          if [ -z "$AUR_KEY" ]; then
+            echo "::warning::AUR_SSH_PRIVATE_KEY isn't set, so blogus wasn't published to the AUR (see CONTRIBUTING.md, Releasing)"
+            exit 0
+          fi
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_KEY" > ~/.ssh/aur && chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone ssh://aur@aur.archlinux.org/blogus.git aur-repo
+          cp aur/PKGBUILD aur/.SRCINFO aur-repo/
+          cd aur-repo
+          git config user.name "AgentSkillsPro"
+          git config user.email "release@agentskillspro.com"
+          git add PKGBUILD .SRCINFO
+          git diff --cached --quiet && { echo "AUR already at $VERSION"; exit 0; }
+          git commit -m "blogus $VERSION"
+          git push origin HEAD:master
+
+  conda-forge:
+    needs: [preflight, pypi]
+    if: needs.preflight.outputs.stable == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: manifests, path: m }
+      # conda-forge's bot updates an existing feedstock from PyPI by itself.
+      # Only the first release needs a staged-recipes pull request.
+      - name: Open the conda-forge/staged-recipes pull request (first release only)
+        env:
+          GH_TOKEN: ${{ secrets.CONDA_FORGE_TOKEN }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          if curl -fsI https://github.com/conda-forge/blogus-feedstock >/dev/null; then
+            echo "::notice::conda-forge/blogus-feedstock exists; its bot picks up $VERSION from PyPI"
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::CONDA_FORGE_TOKEN isn't set, so no staged-recipes pull request was opened (see CONTRIBUTING.md, Releasing). The recipe is in the manifests artifact."
+            exit 0
+          fi
+          set -euo pipefail
+          if [ -n "$(gh pr list -R conda-forge/staged-recipes --search 'blogus in:title' --state open --json number -q '.[].number')" ]; then
+            echo "::notice::a staged-recipes pull request for blogus is already open"
+            exit 0
+          fi
+          user=$(gh api user --jq .login)
+          gh repo fork conda-forge/staged-recipes --clone=false >/dev/null 2>&1 || true
+          gh repo sync "$user/staged-recipes" --source conda-forge/staged-recipes --branch main
+          git clone --depth 1 "https://x-access-token:$GH_TOKEN@github.com/$user/staged-recipes.git" sr
+          cd sr
+          git checkout -b blogus
+          mkdir -p recipes/blogus
+          cp ../m/conda-forge/recipes/blogus/recipe.yaml recipes/blogus/recipe.yaml
+          git config user.name "blogus release"
+          git config user.email "release@agentskillspro.com"
+          git add recipes/blogus
+          git commit -m "Add blogus $VERSION"
+          git push -f origin blogus
+          gh pr create -R conda-forge/staged-recipes --head "$user:blogus" --base main \
+            --title "Add blogus" \
+            --body "blogus $VERSION (https://pypi.org/project/blogus/$VERSION/): catch prompt and agent-skill changes in CI. noarch: python, built and tested with rattler-build in blogus's release workflow. Maintainer: @dipankar."
