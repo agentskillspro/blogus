@@ -67,7 +67,7 @@ def login(
             "login needs someone to approve it in a browser; there is no terminal here",
             next=[
                 "set ASP_API_KEY (an aspk_ key from the console)",
-                "blogus login --with-key aspk_...",
+                "printf '%s' \"$KEY\" | blogus login --with-key -",
                 "blogus login --wait  # print the code and wait for approval",
             ],
         )

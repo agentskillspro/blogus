@@ -180,6 +180,57 @@ def test_login_without_terminal_explains_ci_options():
     assert any("ASP_API_KEY" in step for step in e.value.next)
 
 
+def _session_api(monkeypatch, seen):
+    def handler(request):
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"workspace_id": "ws_1", "email": "a@example.com"})
+
+    real = AspClient
+    monkeypatch.setattr(
+        account_ops, "AspClient", lambda base, token: real(base, token, transport(handler))
+    )
+
+
+def test_login_with_key_from_stdin(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+
+    from blogus.interfaces.cli.main import cli
+
+    monkeypatch.delenv("CI", raising=False)
+    seen = []
+    _session_api(monkeypatch, seen)
+    r = CliRunner().invoke(cli, ["login", "--with-key", "-", "--json"], input="aspk_piped\n")
+    doc = json.loads(r.stdout)
+    assert r.exit_code == 0 and doc["ok"], r.output
+    assert seen == ["Bearer aspk_piped"]
+    assert 'token = "aspk_piped"' in asp.config_path().read_text()
+
+
+def test_login_with_key_from_empty_stdin_is_a_usage_error(monkeypatch):
+    from click.testing import CliRunner
+
+    from blogus.interfaces.cli.main import cli
+
+    monkeypatch.delenv("CI", raising=False)
+    seen = []
+    _session_api(monkeypatch, seen)
+    r = CliRunner().invoke(cli, ["login", "--with-key", "-", "--json"], input="\n")
+    doc = json.loads(r.stdout)
+    assert r.exit_code == 2 and doc["error"]["code"] == "invalid_input"
+    assert seen == []  # nothing was sent
+
+
+def test_login_with_key_from_stdin_in_ci_points_at_asp_api_key(monkeypatch):
+    from click.testing import CliRunner
+
+    from blogus.interfaces.cli.main import cli
+
+    monkeypatch.setenv("CI", "true")
+    r = CliRunner().invoke(cli, ["login", "--with-key", "-", "--json"], input="aspk_x\n")
+    doc = json.loads(r.stdout)
+    assert r.exit_code == 2 and "ASP_API_KEY" in doc["error"]["next"][0]
+
+
 def test_whoami_signed_out_is_not_an_error():
     r = account_ops.whoami()
     assert r.exit_code == 0 and r.data["signed_in"] is False

@@ -25,6 +25,14 @@ keep: stdout is the result only, `--json` prints one envelope, exit codes are
 0/1/2, nothing waits for input without a terminal, and prompt text never goes
 into the lock file or to the network.
 
+Changes to `login`, `push`, `verify --against cloud` or the API client should
+also pass the end-to-end check against a local AgentSkillsPro API (needs
+docker, cargo and an API checkout):
+
+```sh
+uv run python scripts/asp-e2e/run.py --api-dir ../api-agentskillspro-com
+```
+
 Pull requests:
 
 - One change per pull request, with tests. `uv run pytest` must pass with no
