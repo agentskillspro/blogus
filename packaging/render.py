@@ -105,7 +105,7 @@ def homebrew(version: str, sha: str, pins: list[tuple[str, str]]) -> str:
     (testpath/"AGENTS.md").write "Answer in one sentence.\\n"
     system bin/"blogus", "lock", "--path", testpath
     system bin/"blogus", "verify", "--path", testpath
-    (testpath/"AGENTS.md").write "Answer at length.\\n"
+    (testpath/"AGENTS.md").append_lines "Then list sources."
     assert_match "lock.changed", shell_output("#{{bin}}/blogus verify --path #{{testpath}} --json", 1)
   end
 end
