@@ -4,7 +4,15 @@ import click
 
 from blogus.application import account_ops
 from blogus.application import operations as ops
-from blogus.interfaces.cli.output import Out, interactive, json_option, path_option, run
+from blogus.interfaces.cli.output import (
+    Out,
+    interactive,
+    json_option,
+    path_option,
+    read_stdin,
+    run,
+)
+from blogus.shared.exceptions import InvalidInput
 
 
 def _render_login(r, out: Out) -> None:
@@ -18,7 +26,8 @@ def _render_login(r, out: Out) -> None:
     "--with-key",
     "api_key",
     metavar="KEY",
-    help="Save an existing aspk_ API key instead of signing in.",
+    help="Save an existing aspk_ API key instead of signing in. '-' reads it from "
+    "standard input, which keeps it out of shell history and the process list.",
 )
 @click.option(
     "--wait", is_flag=True, help="Print the sign-in code and wait even without a terminal."
@@ -31,6 +40,18 @@ def login_cmd(api_key=None, wait=False, out=None):
     Opens a device sign-in: you approve a code in the browser. In CI, set
     ASP_API_KEY instead of logging in.
     """
+    if api_key == "-":
+        try:
+            api_key = read_stdin("--with-key").strip()
+        except InvalidInput as e:
+            # In CI there is nothing to log in to: commands read ASP_API_KEY directly.
+            e.next = ["set ASP_API_KEY instead; push and verify --against cloud read it", *e.next]
+            raise
+        if not api_key:
+            raise InvalidInput(
+                "--with-key - read an empty key from standard input",
+                next=["printf '%s' \"$ASP_API_KEY\" | blogus login --with-key -"],
+            )
     return account_ops.login(api_key, interactive(), wait, notify=out.note)
 
 

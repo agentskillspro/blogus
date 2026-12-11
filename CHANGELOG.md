@@ -33,6 +33,7 @@ question: did any prompt this repo ships change without review?
 - Optional AgentSkillsPro account: `login`, `logout`, `whoami`, `push` (lock
   history: paths, hashes, names and line numbers from the lock plus repo,
   branch and commit; never prompt text) and `verify --against cloud`.
+  `login --with-key -` reads an existing key from stdin.
 - `blogus config` shows each setting and where it came from.
 
 ### Changed
