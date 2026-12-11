@@ -35,6 +35,8 @@ question: did any prompt this repo ships change without review?
   branch and commit; never prompt text) and `verify --against cloud`.
   `login --with-key -` reads an existing key from stdin.
 - `blogus config` shows each setting and where it came from.
+- Install with Homebrew (`agentskillspro/tap/blogus`), from the AUR (`blogus`)
+  or as a container (`ghcr.io/agentskillspro/blogus`), besides PyPI.
 
 ### Changed
 
