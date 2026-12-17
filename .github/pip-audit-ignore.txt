@@ -1,0 +1,2 @@
+# Known advisories that cannot be fixed yet, one per line:
+# <ADVISORY-ID>  # <one-line reason and tracking link or removal condition>

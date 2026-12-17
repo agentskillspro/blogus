@@ -37,6 +37,7 @@ question: did any prompt this repo ships change without review?
 - `blogus config` shows each setting and where it came from.
 - Install with Homebrew (`agentskillspro/tap/blogus`), from the AUR (`blogus`)
   or as a container (`ghcr.io/agentskillspro/blogus`), besides PyPI.
+- CI dependency vulnerability (`pip-audit`) and licence (`pip-licenses`) audit job over core and `llm` extras, `.github/pip-audit-ignore.txt`, and `.github/dependabot.yml` for `pip`, `github-actions`, and `docker`.
 
 ### Changed
 

@@ -26,6 +26,17 @@ uv run ruff check . && uv run ruff format --check .
 uv run blogus verify
 ```
 
+To run the dependency vulnerability and licence audit locally (covering core and the `llm` extra):
+
+```sh
+uv export --no-dev --all-extras --no-hashes --no-emit-project -o /tmp/audit-req.txt
+uvx pip-audit -r /tmp/audit-req.txt --no-deps --disable-pip
+uv venv /tmp/audit-venv && uv pip install --python /tmp/audit-venv --no-deps . && uv pip install --python /tmp/audit-venv -r /tmp/audit-req.txt
+uvx pip-licenses --python /tmp/audit-venv/bin/python --format=markdown --fail-on="GPL;GPLv2;GPLv3;AGPL;AGPLv3;GNU General Public License;GNU Affero General Public License"
+```
+
+Known advisories that cannot be fixed yet are listed in `.github/pip-audit-ignore.txt` with their advisory ID and a one-line reason.
+
 [AGENTS.md](AGENTS.md) describes the layout and the rules every change must
 keep: stdout is the result only, `--json` prints one envelope, exit codes are
 0/1/2, nothing waits for input without a terminal, and prompt text never goes

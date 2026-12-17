@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -76,3 +78,32 @@ jobs:
           /tmp/smoke/bin/blogus verify --path /tmp/project
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
             | /tmp/smoke/bin/blogus mcp | grep -q '"serverInfo"'
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Export locked runtime dependencies
+        run: uv export --no-dev --all-extras --no-hashes --no-emit-project -o /tmp/audit-req.txt
+      - name: Vulnerability audit (pip-audit)
+        run: |
+          ignore_args=""
+          if [ -f .github/pip-audit-ignore.txt ]; then
+            while IFS= read -r line; do
+              id="${line%%#*}"
+              id="${id//[[:space:]]/}"
+              if [ -n "$id" ]; then
+                ignore_args="$ignore_args --ignore-vuln $id"
+              fi
+            done < .github/pip-audit-ignore.txt
+          fi
+          uvx pip-audit -r /tmp/audit-req.txt --no-deps --disable-pip $ignore_args
+      - name: Licence audit (pip-licenses)
+        run: |
+          uv venv /tmp/audit-venv
+          uv pip install --python /tmp/audit-venv --no-deps .
+          uv pip install --python /tmp/audit-venv -r /tmp/audit-req.txt
+          uvx pip-licenses --python /tmp/audit-venv/bin/python \
+            --format=markdown \
+            --fail-on="GPL;GPLv2;GPLv3;AGPL;AGPLv3;GNU General Public License;GNU Affero General Public License"
