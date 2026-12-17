@@ -41,7 +41,7 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.8",
     "mypy>=1.11.2",
-    "mcp>=1.2",
+    "mcp>=2.3.0",
     "pre-commit>=3.5.0",
 ]
 
