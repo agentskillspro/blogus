@@ -10,6 +10,8 @@ question: did any prompt this repo ships change without review?
 
 ### Added
 
+- Detect OpenAI `responses.parse` and `responses.stream` in Python and JS/TS.
+  Run `blogus lock` to record these newly detected calls.
 - `scan`, `lock` and `verify` cover agent skills (every `SKILL.md` directory,
   hashed with its reference files), agent instruction files (`CLAUDE.md`,
   `AGENTS.md`, Cursor, Copilot, Windsurf and Cline rules) and LLM calls in

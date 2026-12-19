@@ -167,6 +167,46 @@ def run(chain, llm, messages):
     assert PythonPromptParser().parse_string(src) == []
 
 
+def test_python_responses_parse_and_stream():
+    src = """
+client.responses.parse(input="one")
+with client.responses.stream(input="two"):
+    pass
+
+async def run():
+    await client.responses.parse(input="three")
+    async with client.responses.stream(input="four"):
+        pass
+"""
+    calls = PythonPromptParser().parse_string(src)
+    assert [c.api_type for c in calls] == ["openai"] * 4
+    assert [c.payload for c in calls] == [{"input": s} for s in ("one", "two", "three", "four")]
+
+
+def test_python_responses_in_unparseable_file():
+    src = """if :
+client.responses.parse(input="a")
+client.responses.stream(input="b")
+other_responses.parse(input="skip")
+"""
+    calls = PythonPromptParser().parse_string(src)
+    assert [c.line_number for c in calls if c.incomplete] == [2, 3]
+
+
+def test_js_responses_parse_and_stream():
+    src = """
+client.responses.parse({input: "one"});
+client.responses.stream({input: "two"});
+async function run() {
+    await client.responses.parse({input: "three"});
+    await client.responses.stream({input: "four"});
+}
+"""
+    calls = JSPromptParser().parse_string(src)
+    assert [c.api_type for c in calls] == ["openai"] * 4
+    assert [c.line_number for c in calls] == [2, 3, 5, 6]
+
+
 def test_python_marker_attaches_to_the_call_below():
     src = """
 import openai
