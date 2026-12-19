@@ -25,7 +25,7 @@ LLM_CALL_PATTERNS = [
     #   client.messages
     #     .create({...})
     (r"\bchat\s*\??\.\s*completions\s*\??\.\s*(?:create|parse)\s*\(", "openai"),
-    (r"\bresponses\s*\??\.\s*create\s*\(", "openai"),
+    (r"\bresponses\s*\??\.\s*(?:create|parse|stream)\s*\(", "openai"),
     (r"\bmessages\s*\??\.\s*(?:create|stream)\s*\(", "anthropic"),
     (r"\b(?:generateText|streamText|generateObject|streamObject)\s*\(", "vercel-ai"),
     (r"\.invoke\s*\(\s*\[", "langchain"),

@@ -94,7 +94,9 @@ def match_api(chain: list[str]) -> str | None:
         return "litellm"
     if low[-3:] in (["chat", "completions", "create"], ["chat", "completions", "parse"]):
         return "instructor" if low[0] == "instructor" else "openai"
-    if low[-2:] in (["chatcompletion", "create"], ["responses", "create"]):
+    if low[-2:] == ["chatcompletion", "create"]:
+        return "openai"
+    if low[-2:] in (["responses", "create"], ["responses", "parse"], ["responses", "stream"]):
         return "openai"
     if low[-2:] in (["messages", "create"], ["messages", "stream"]):
         return "anthropic"
@@ -598,7 +600,8 @@ class PythonPromptParser:
     def _regex_fallback(self, source: str) -> list[DetectedPrompt]:
         """Files that don't parse still get their LLM calls reported (prompt unknown)."""
         pattern = re.compile(
-            r"(chat\.completions\.create|messages\.create|responses\.create|litellm\.a?completion)\s*\("
+            r"(chat\.completions\.create|messages\.create|responses\.create|"
+            r"\bresponses\.(?:parse|stream)|litellm\.a?completion)\s*\("
         )
         found = []
         for i, line in enumerate(source.splitlines(), 1):
