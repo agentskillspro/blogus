@@ -14,6 +14,9 @@ question: did any prompt this repo ships change without review?
   hashed with its reference files), agent instruction files (`CLAUDE.md`,
   `AGENTS.md`, Cursor, Copilot, Windsurf and Cline rules) and LLM calls in
   code, as well as `.prompt` files.
+- Python LangChain chat model calls (`.invoke`, `.ainvoke`, `.stream` and
+  `.astream` with a message list) are detected and hashed, matching JS/TS;
+  dict-argument runnable chain calls are not matched.
 - `blogus diff [ref]`: what changed since `prompts.lock` was last committed.
 - `blogus` with no arguments prints a status summary and what to run next.
 - **Code hashes changed.** A call's hash now covers its prompt-bearing

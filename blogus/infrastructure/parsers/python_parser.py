@@ -1,9 +1,10 @@
 """Find LLM API calls in Python source.
 
-Detects OpenAI (chat completions and responses), Anthropic (messages) and
-LiteLLM calls with Python's ast module and extracts what they send as a
-structured value: every prompt-bearing argument (messages, system, input,
-instructions, prompt, ...) with lists, dicts and content blocks kept intact.
+Detects OpenAI (chat completions and responses), Anthropic (messages),
+LiteLLM and LangChain chat model calls with Python's ast module and extracts
+what they send as a structured value: every prompt-bearing argument
+(messages, system, input, instructions, prompt, ...) with lists, dicts and
+content blocks kept intact.
 
 Names are resolved the way Python would at the call: the last assignment
 before the call in the same function, else the enclosing scope, else the
@@ -38,6 +39,9 @@ PROMPT_KEYWORDS = (
     "tools",
 )
 LITELLM_FUNCS = {"completion", "acompletion", "text_completion", "atext_completion", "responses"}
+# LangChain chat models are called with a message list; a dict argument is a
+# runnable chain's input, which is not matched (too many false positives).
+LANGCHAIN_METHODS = {"invoke", "ainvoke", "stream", "astream"}
 MAX_DEPTH = 12
 # Representation steps per call: bounds the work (and the hash input) however
 # names are reassigned; beyond it, source text stands in for values.
@@ -267,13 +271,17 @@ class PythonPromptParser:
     def _check_call(
         self, node: ast.Call, scope: _Scope, function: str | None, stmt: ast.stmt | None
     ) -> None:
-        api = match_api(self._chain(node.func))
-        if not api:
-            return
-        payload: dict = {}
         self._budget = MAX_WORK
         self._incomplete = False
         self._following: set[int] = set()  # functions being followed (no recursion)
+        api = match_api(self._chain(node.func))
+        if not api and self._is_langchain_call(node, scope):
+            api = "langchain"
+        if not api:
+            return
+        payload: dict = {}
+        if api == "langchain":
+            payload["messages"] = self._repr(node.args[0], scope, (_pos(node), node), 0)
         for kw in node.keywords:
             if kw.arg is None:
                 payload.setdefault("**", []).append(
@@ -305,6 +313,33 @@ class PythonPromptParser:
                 incomplete=self._incomplete,
             )
         )
+
+    def _is_langchain_call(self, node: ast.Call, scope: _Scope) -> bool:
+        """`.invoke([...])` and friends: a chat model called with a message list,
+        mirroring the JS rule. The list may be a name bound to one in this file."""
+        if (
+            not isinstance(node.func, ast.Attribute)
+            or node.func.attr not in LANGCHAIN_METHODS
+            or not node.args
+        ):
+            return False
+        first = node.args[0]
+        if isinstance(first, ast.List):
+            return True
+        return isinstance(first, ast.Name) and self._bound_to_list(
+            first.id, scope, (_pos(node), node), set()
+        )
+
+    def _bound_to_list(self, name: str, scope: _Scope, ref: tuple, seen: set[str]) -> bool:
+        if name in seen:
+            return False
+        seen.add(name)
+        for value, where, at in self._candidates(name, scope, ref):
+            if isinstance(value, ast.List):
+                return True
+            if isinstance(value, ast.Name) and self._bound_to_list(value.id, where, at, seen):
+                return True
+        return False
 
     # -------------------------------------------------------- representation
 
@@ -613,7 +648,7 @@ def _display(payload: dict) -> str:
         if (
             key == "messages"
             and isinstance(value, list)
-            and all(isinstance(m, dict) for m in value)
+            and all(isinstance(m, dict) and "role" in m and "content" in m for m in value)
         ):
             for m in value:
                 content = m.get("content")

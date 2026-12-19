@@ -115,6 +115,58 @@ def test_python_api_matching():
     assert match_api(["objects", "create"]) is None
 
 
+def test_python_detects_langchain_chat_model_calls():
+    src = """
+from langchain_core.messages import HumanMessage, SystemMessage
+def reply(llm, q):
+    return llm.invoke([SystemMessage(content="Be terse."), HumanMessage(content=q)])
+"""
+    [d] = PythonPromptParser().parse_string(src)
+    assert d.api_type == "langchain"
+    assert d.function_name == "reply"
+    assert "Be terse." in d.prompt_text
+    changed = PythonPromptParser().parse_string(src.replace("Be terse.", "Be verbose."))
+    assert changed[0].hash_input != d.hash_input  # the message list is hashed as the prompt
+
+
+def test_python_detects_langchain_async_calls():
+    src = """
+async def reply(llm, q):
+    await llm.ainvoke([("system", "Be terse."), ("human", q)])
+    async for chunk in llm.astream([("human", q)]):
+        yield chunk
+"""
+    found = PythonPromptParser().parse_string(src)
+    assert [d.api_type for d in found] == ["langchain", "langchain"]
+
+
+def test_python_detects_langchain_name_bound_message_list():
+    src = """
+from langchain_core.messages import HumanMessage, SystemMessage
+MESSAGES = [SystemMessage(content="Be terse.")]
+def reply(llm, q):
+    messages = [HumanMessage(content=q)]
+    llm.stream(MESSAGES)
+    return llm.invoke(messages)
+"""
+    found = PythonPromptParser().parse_string(src)
+    assert [d.api_type for d in found] == ["langchain", "langchain"]
+    assert "Be terse." in found[0].prompt_text
+
+
+def test_python_ignores_langchain_dict_input():
+    # A dict argument is a runnable chain's input, not a chat model's message
+    # list: matching it would flag far too many unrelated .invoke calls.
+    src = """
+def run(chain, llm, messages):
+    chain.invoke({"question": "hi"})
+    payload = {"question": "hi"}
+    chain.ainvoke(payload)
+    llm.invoke(messages)  # bound elsewhere: not known to be a list
+"""
+    assert PythonPromptParser().parse_string(src) == []
+
+
 def test_python_marker_attaches_to_the_call_below():
     src = """
 import openai
