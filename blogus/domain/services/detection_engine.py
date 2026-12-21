@@ -109,6 +109,10 @@ class ScanResult:
     markers: list[Marker] = field(default_factory=list)  # markers with no call under them
     problems: list[ScanProblem] = field(default_factory=list)
     prompt_files: dict[str, ParsedPromptFile] = field(default_factory=dict)  # by path
+    # Source files scanned for LLM calls, and those that import an LLM SDK but
+    # had no call blogus could find: (path, SDK), so coverage gaps are visible.
+    code_files: int = 0
+    uncovered: list[tuple[str, str]] = field(default_factory=list)
 
     def by_kind(self, kind: str) -> list[Artifact]:
         return [a for a in self.artifacts if a.kind == kind]
@@ -164,6 +168,7 @@ def scan(
     result.artifacts.sort(key=lambda a: a.id)
     result.markers.sort(key=lambda m: (m.path, m.line))
     result.problems.sort(key=lambda p: (p.path, p.line or 0, p.message))
+    result.uncovered.sort()
     return result
 
 
@@ -258,9 +263,12 @@ def _scan_code(root: Path, files: list[str], result: ScanResult) -> None:
                 "typescript" if rel.endswith((".ts", ".tsx", ".mts", ".cts")) else "javascript"
             )
 
-        incomplete = any(
-            getattr(d, "incomplete", False) for d in detections if d.detection_type != "marker"
-        )
+        result.code_files += 1
+        parser = py if language == "python" else js
+        calls = [d for d in detections if d.detection_type != "marker"]
+        if not calls and parser.llm_sdk:
+            result.uncovered.append((rel, parser.llm_sdk))
+        incomplete = any(getattr(d, "incomplete", False) for d in calls)
         file_hash = hashing.hash_bytes(path.read_bytes()) if incomplete else None
         if incomplete:
             result.problems.append(

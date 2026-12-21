@@ -244,3 +244,131 @@ def test_code_ids_are_unique_per_file(tmp_path):
         "    openai.chat.completions.create(messages=[{'role': 'user', 'content': 'b'}])\n"
     )
     assert [a.id for a in scan(Path(tmp_path), ("code",)).artifacts] == ["x.py#f", "x.py#f-2"]
+
+
+# ------------------------------------------------- wrappers and coverage gaps
+
+WRAPPED_PROPERTY = """
+from typing import Any
+
+PROMPT = "Write one scenario for {citation}."
+
+
+def _litellm_completion():
+    import litellm
+
+    return litellm.completion
+
+
+class Generator:
+    def __init__(self, model, completion=None):
+        self.model = model
+        self._completion = completion
+
+    @property
+    def completion(self):
+        if self._completion is None:
+            self._completion = _litellm_completion()
+        return self._completion
+
+    def scenario(self, p) -> Any:
+        prompt = PROMPT.format(citation=p.citation)
+        return self.completion(model=self.model, messages=[{"role": "user", "content": prompt}])
+"""
+
+
+def test_call_through_a_property_returning_the_sdk_function_is_detected():
+    # regllm-style: the client function comes from a property, built by a helper.
+    found = PythonPromptParser().parse_string(WRAPPED_PROPERTY, "gen.py")
+    assert [(d.api_type, d.function_name) for d in found] == [("litellm", "scenario")]
+    assert "Write one scenario for {citation}." in found[0].prompt_text
+
+
+def test_call_through_aliases_and_self_attributes_is_detected():
+    src = """
+import litellm
+from openai import OpenAI
+from litellm import acompletion
+
+complete = litellm.completion
+client = OpenAI()
+
+
+def make_create():
+    return client.chat.completions.create
+
+
+class Bot:
+    def __init__(self):
+        self.create = make_create()
+
+    def ask(self, q):
+        return self.create(model="m", messages=[{"role": "user", "content": q}])
+
+
+def one(q):
+    return complete(model="m", messages=[{"role": "user", "content": "One: " + q}])
+
+
+async def two(q):
+    return await acompletion(model="m", messages=[{"role": "user", "content": "Two"}])
+"""
+    found = PythonPromptParser().parse_string(src, "bot.py")
+    assert [(d.api_type, d.function_name) for d in found] == [
+        ("openai", "ask"),
+        ("litellm", "one"),
+        ("litellm", "two"),
+    ]
+
+
+def test_helper_that_builds_the_messages_is_followed():
+    src = """
+from openai import OpenAI
+
+client = OpenAI()
+
+
+def build(q):
+    return [{"role": "system", "content": "Be brief."}, {"role": "user", "content": q}]
+
+
+def ask(q):
+    return client.chat.completions.create(model="m", messages=build(q))
+"""
+    (d,) = PythonPromptParser().parse_string(src, "a.py")
+    assert "Be brief." in d.hash_input
+
+
+def test_unrelated_self_calls_are_not_llm_calls():
+    src = """
+import litellm
+
+
+class Store:
+    def __init__(self):
+        self.save = print
+
+    def run(self, x):
+        self.save(messages=[x])
+        self.helper(messages=[x])
+"""
+    assert PythonPromptParser().parse_string(src, "s.py") == []
+
+
+def test_scan_reports_files_that_import_an_sdk_with_no_call_found(tmp_path):
+    (tmp_path / "client.py").write_text("from openai import OpenAI\n\nclient = OpenAI()\n")
+    (tmp_path / "types_only.py").write_text("from openai.types.chat import ChatCompletion\n")
+    (tmp_path / "app.py").write_text(
+        "from client import client\n\n"
+        "def ask(q):\n"
+        "    return client.chat.completions.create(model='m', messages=[{'role': 'user', 'content': q}])\n"
+    )
+    (tmp_path / "plain.py").write_text("print('hi')\n")
+    (tmp_path / "web.ts").write_text(
+        'import Anthropic from "@anthropic-ai/sdk";\nexport const client = new Anthropic();\n'
+    )
+    (tmp_path / "notes.ts").write_text('const s = "import x from \\"openai\\"";\n')
+    result = scan(tmp_path)
+    assert [a.id for a in result.artifacts if a.kind == "code"] == ["app.py#ask"]
+    assert result.code_files == 6
+    assert result.uncovered == [("client.py", "openai"), ("web.ts", "@anthropic-ai/sdk")]

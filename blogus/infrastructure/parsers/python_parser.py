@@ -43,6 +43,28 @@ LITELLM_FUNCS = {"completion", "acompletion", "text_completion", "atext_completi
 # runnable chain's input, which is not matched (too many false positives).
 LANGCHAIN_METHODS = {"invoke", "ainvoke", "stream", "astream"}
 MAX_DEPTH = 12
+# How many names, attributes and function returns a callee is followed through
+# to find the LLM function it stands for (`self.completion = litellm.completion`).
+MAX_CALLEE_DEPTH = 6
+# Modules whose import means the file probably talks to an LLM. Used only to
+# tell the user which files had no call blogus could find (scan coverage).
+LLM_SDKS = {
+    "openai",
+    "anthropic",
+    "litellm",
+    "instructor",
+    "langchain",
+    "langchain_openai",
+    "langchain_anthropic",
+    "langchain_core",
+    "langchain_community",
+    "google.genai",
+    "google.generativeai",
+    "mistralai",
+    "cohere",
+    "groq",
+    "ollama",
+}
 # Representation steps per call: bounds the work (and the hash input) however
 # names are reassigned; beyond it, source text stands in for values.
 MAX_WORK = 2000
@@ -118,8 +140,11 @@ class _Scope:
 class PythonPromptParser:
     def __init__(self):
         self.detected_prompts: list[DetectedPrompt] = []
+        # An LLM SDK module the last parsed file imports (None if none).
+        self.llm_sdk: str | None = None
 
     def parse_file(self, file_path: Path) -> list[DetectedPrompt]:
+        self.llm_sdk = None
         try:
             source = file_path.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
@@ -132,11 +157,13 @@ class PythonPromptParser:
         self._lines = source.splitlines()
         self._imports: dict[str, str] = {}
         self._used_markers: set[int] = set()
+        self.llm_sdk = None
         try:
             tree = ast.parse(source, filename=str(filename))
         except (SyntaxError, ValueError):
             return self._regex_fallback(source)
         self._collect_imports(tree)
+        self.llm_sdk = _llm_sdk(tree)
         self._parents: dict[int, ast.AST] = {}
         self._field: dict[int, str] = {}  # which field of its parent a node sits in
         for n in ast.walk(tree):
@@ -277,6 +304,8 @@ class PythonPromptParser:
         self._incomplete = False
         self._following: set[int] = set()  # functions being followed (no recursion)
         api = match_api(self._chain(node.func))
+        if not api:
+            api = self._callee_api(node.func, scope, (_pos(node), node), 0, set())
         if not api and self._is_langchain_call(node, scope):
             api = "langchain"
         if not api:
@@ -315,6 +344,99 @@ class PythonPromptParser:
                 incomplete=self._incomplete,
             )
         )
+
+    def _callee_api(
+        self, expr: ast.AST | None, scope: _Scope, ref: tuple, depth: int, seen: set[int]
+    ) -> str | None:
+        """The provider API of an LLM function reached through a wrapper.
+
+        `complete = litellm.completion`, `self.create = client.chat.completions.create`,
+        a `@property` or same-file function returning `litellm.completion`: the
+        callee is followed through names, `self.<attr>` assignments in its
+        class and function returns to a reference to a known API function.
+        """
+        if expr is None or depth > MAX_CALLEE_DEPTH or id(expr) in seen:
+            return None
+        seen.add(id(expr))
+        if isinstance(expr, ast.Attribute):
+            api = match_api(self._chain(expr))
+            if api:
+                return api
+            base = expr.value
+            if isinstance(base, ast.Name) and base.id in ("self", "cls"):
+                for value, where, at in self._class_attr(expr.attr, scope):
+                    api = self._callee_api(value, where, at, depth + 1, seen)
+                    if api:
+                        return api
+            return None
+        if isinstance(expr, ast.Name):
+            if expr.id in self._imports:  # from litellm import completion
+                return match_api(self._chain(expr))
+            for value, where, at in self._candidates(expr.id, scope, ref):
+                if isinstance(value, ast.expr):
+                    api = self._callee_api(value, where, at, depth + 1, seen)
+                    if api:
+                        return api
+            return None
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            # make_client(): what a same-file function returns
+            for value, _where, _at in self._candidates(expr.func.id, scope, ref):
+                if isinstance(value, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    api = self._returns_api(value, depth, seen)
+                    if api:
+                        return api
+        return None
+
+    def _returns_api(self, fn: ast.AST, depth: int, seen: set[int]) -> str | None:
+        inner = self._scope_of.get(id(fn))
+        if inner is None:
+            return None
+        for ret in _own_returns(fn):
+            api = self._callee_api(ret.value, inner, (_pos(ret), ret), depth + 1, seen)
+            if api:
+                return api
+        return None
+
+    def _class_attr(self, attr: str, scope: _Scope) -> list:
+        """What `self.<attr>` may be in the class around `scope`: a property's
+        return values, a class attribute, or any `self.<attr> = value` in a method."""
+        cls: _Scope | None = scope
+        while cls is not None and not cls.is_class:
+            cls = cls.parent
+        if cls is None:
+            return []
+        out = []
+        for _where, value, stmt in cls.assigns.get(attr, []):
+            if isinstance(value, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if any(
+                    (isinstance(d, ast.Name) and d.id in ("property", "cached_property"))
+                    or (isinstance(d, ast.Attribute) and d.attr == "cached_property")
+                    for d in value.decorator_list
+                ):
+                    inner = self._scope_of.get(id(value))
+                    out += [(r.value, inner, (_pos(r), r)) for r in _own_returns(value)]
+            elif isinstance(value, ast.expr):
+                out.append((value, cls, (_pos(stmt), stmt)))
+        for method in cls.node.body:
+            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            inner = self._scope_of.get(id(method))
+            for n in ast.walk(method):
+                if isinstance(n, ast.Assign):
+                    targets, value = n.targets, n.value
+                elif isinstance(n, ast.AnnAssign) and n.value is not None:
+                    targets, value = [n.target], n.value
+                else:
+                    continue
+                if any(
+                    isinstance(t, ast.Attribute)
+                    and t.attr == attr
+                    and isinstance(t.value, ast.Name)
+                    and t.value.id == "self"
+                    for t in targets
+                ):
+                    out.append((value, inner, (_pos(n), n)))
+        return out
 
     def _is_langchain_call(self, node: ast.Call, scope: _Scope) -> bool:
         """`.invoke([...])` and friends: a chat model called with a message list,
@@ -624,6 +746,24 @@ class PythonPromptParser:
                     )
                 )
         return found
+
+
+def _llm_sdk(tree: ast.AST) -> str | None:
+    """The first LLM SDK module the file imports (type-only modules aside)."""
+    for node in ast.walk(tree):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names = [node.module]
+        for name in names:
+            parts = name.split(".")
+            if "types" in parts:
+                continue
+            for n in (".".join(parts[:2]), parts[0]):
+                if n in LLM_SDKS:
+                    return n
+    return None
 
 
 def _own_returns(fn: ast.AST) -> list[ast.Return]:
