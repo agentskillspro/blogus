@@ -33,7 +33,9 @@ jobs:
       # A full release, not a pre-release like 0.5.0rc1.
       stable: ${{ steps.v.outputs.stable }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: v
         name: Tag, package version, action default and CHANGELOG agree
         run: |
@@ -56,7 +58,9 @@ jobs:
     needs: preflight
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked && uv run pytest
       - run: uv build
@@ -72,11 +76,11 @@ jobs:
             | /tmp/smoke/bin/blogus mcp | grep -q '"serverInfo"'
       - name: Render the Homebrew formula, PKGBUILD and conda recipe
         run: uv run --no-sync python packaging/render.py dist manifests
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
           path: dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: manifests
           path: manifests/
@@ -87,10 +91,12 @@ jobs:
     needs: [preflight, build]
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: dist, path: dist }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: manifests, path: manifests }
       - name: Install the formula from a local tap, built from source
         env:
@@ -113,10 +119,12 @@ jobs:
     container: archlinux:latest
     steps:
       - run: pacman -Syu --noconfirm --needed base-devel git namcap
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: dist, path: dist }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: manifests, path: manifests }
       - name: makepkg, install, run
         run: |
@@ -135,7 +143,7 @@ jobs:
           blogus lock --path /tmp/project
           blogus verify --path /tmp/project
           mkdir -p "$GITHUB_WORKSPACE/aur" && cp PKGBUILD .SRCINFO "$GITHUB_WORKSPACE/aur/"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: aur
           path: aur/
@@ -146,9 +154,9 @@ jobs:
     runs-on: ubuntu-latest
     container: condaforge/miniforge3:latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: dist, path: dist }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: manifests, path: manifests }
       - name: Build and test the recipe with rattler-build (as conda-forge does)
         run: |
@@ -162,8 +170,10 @@ jobs:
     needs: [preflight, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: dist, path: dist }
       - name: Build the image and run it on the sample project
         run: |
@@ -184,9 +194,9 @@ jobs:
     permissions:
       id-token: write  # PyPI trusted publishing
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: dist, path: dist }
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           skip-existing: true
       - name: PyPI serves the sdist the manifests were rendered from
@@ -209,8 +219,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: dist, path: dist }
       - name: Release notes from CHANGELOG.md
         env:
@@ -225,7 +235,7 @@ jobs:
           flags=()
           [ "$STABLE" = true ] || flags+=(--prerelease)
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" dist/* --notes-file notes.md "${flags[@]}"
+            || gh release create "$GITHUB_REF_NAME" dist/* --notes-file notes.md --generate-notes "${flags[@]}"
           if [ "$STABLE" = true ]; then
             major="v$(echo "${GITHUB_REF_NAME#v}" | cut -d. -f1)"
             git tag -f "$major" "$GITHUB_REF_NAME"
@@ -239,12 +249,14 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: dist, path: dist }
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -258,7 +270,7 @@ jobs:
           tags="ghcr.io/agentskillspro/blogus:$VERSION"
           [ "$STABLE" = true ] && tags="$tags,ghcr.io/agentskillspro/blogus:latest"
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: dist
           file: packaging/Dockerfile
@@ -272,7 +284,7 @@ jobs:
     if: needs.preflight.outputs.stable == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: manifests, path: m }
       - name: Commit Formula/blogus.rb to agentskillspro/homebrew-tap
         env:
@@ -305,7 +317,7 @@ jobs:
     if: needs.preflight.outputs.stable == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: aur, path: aur }
       - name: Push PKGBUILD and .SRCINFO to aur.archlinux.org/blogus
         env:
@@ -336,7 +348,7 @@ jobs:
     if: needs.preflight.outputs.stable == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: manifests, path: m }
       # conda-forge's bot updates an existing feedstock from PyPI by itself.
       # Only the first release needs a staged-recipes pull request.
