@@ -372,3 +372,19 @@ def test_action_default_version_matches_package():
     action = (Path(__file__).parent.parent / "action.yml").read_text()
     match = re.search(r'^  version:\n(?:    .*\n)*?    default: "([^"]+)"', action, re.M)
     assert match and match.group(1) == __version__
+
+
+def test_scan_says_which_sdk_files_had_no_call_found(tmp_path):
+    (tmp_path / "llm.py").write_text(
+        "from mymodule import complete\nimport litellm\n\n"
+        "def ask(q):\n    return complete(messages=[{'role': 'user', 'content': q}])\n"
+    )
+    r = blogus(tmp_path, "scan")
+    assert r.exit_code == 0
+    assert "Coverage: 1 file(s) import an LLM SDK but blogus found no LLM call" in r.stdout
+    assert "llm.py  (litellm)" in r.stdout
+    doc = as_json(blogus(tmp_path, "scan", "--json"))
+    assert doc["data"]["coverage"] == {
+        "code_files": 1,
+        "uncovered": [{"path": "llm.py", "sdk": "litellm"}],
+    }

@@ -31,6 +31,30 @@ LLM_CALL_PATTERNS = [
     (r"\.invoke\s*\(\s*\[", "langchain"),
 ]
 
+# `from "pkg"`, `import "pkg"`, `require("pkg")` and `import("pkg")`: used
+# only to tell the user which files had no call blogus could find.
+LLM_SDK_IMPORT = re.compile(
+    r"""(?:\bfrom|\bimport|\brequire\s*\(|\bimport\s*\()\s*(["'])(?P<pkg>[^"'\n]+)\1"""
+)
+LLM_SDK_PACKAGES = {
+    "openai",
+    "@anthropic-ai/sdk",
+    "ai",
+    "langchain",
+    "@google/genai",
+    "@google/generative-ai",
+    "@mistralai/mistralai",
+    "cohere-ai",
+    "groq-sdk",
+    "ollama",
+}
+LLM_SDK_SCOPES = ("@ai-sdk/", "@langchain/")
+
+
+def _is_llm_sdk(pkg: str) -> bool:
+    return pkg in LLM_SDK_PACKAGES or pkg.startswith(LLM_SDK_SCOPES)
+
+
 MARKER_PATTERN = re.compile(
     r"@blogus:(?P<name>[\w.-]+)(?:@v(?P<version>\d+))?(?:\s+sha256:(?P<hash>[a-fA-F0-9]+))?",
 )
@@ -227,8 +251,11 @@ def lex(source: str) -> tuple[list[str], dict[int, int]]:
 class JSPromptParser:
     def __init__(self):
         self.detected_prompts: list[JSDetectedPrompt] = []
+        # An LLM SDK package the last parsed file imports (None if none).
+        self.llm_sdk: str | None = None
 
     def parse_file(self, file_path: Path) -> list[JSDetectedPrompt]:
+        self.llm_sdk = None
         try:
             source = file_path.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
@@ -256,6 +283,7 @@ class JSPromptParser:
                 source,
             )
         ]
+        self.llm_sdk = self._llm_sdk()
         self._consts = self._string_constants()
         self._scan_calls()
         if self.uncertain:  # one misread makes the whole file's extraction suspect
@@ -276,6 +304,13 @@ class JSPromptParser:
             else:
                 hi = mid - 1
         return lo + 1
+
+    def _llm_sdk(self) -> str | None:
+        """The first LLM SDK package the file imports or requires (None if none)."""
+        for m in LLM_SDK_IMPORT.finditer(self._source):
+            if self._is_code(m.start()) and _is_llm_sdk(m.group("pkg")):
+                return m.group("pkg")
+        return None
 
     def _is_code(self, pos: int) -> bool:
         return 0 <= pos < len(self._kinds) and self._kinds[pos] == "c"

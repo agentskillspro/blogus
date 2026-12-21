@@ -83,6 +83,7 @@ def _render_scan(r, out: Out) -> None:
         out.note("not a git repository: .gitignore is not applied (see scan.exclude)")
     if not arts:
         out.echo("No prompts found.")
+        _render_coverage(r.data.get("coverage"), out)
         return
     width = max(len(a["kind"]) for a in arts)
     for a in arts:
@@ -95,6 +96,27 @@ def _render_scan(r, out: Out) -> None:
         out.echo(f"{a['kind']:<{width}}  {a['sha256'][:12]}  {where}  {extra}".rstrip())
     out.echo("")
     out.echo(", ".join(f"{n} {k}" for k, n in r.data["counts"].items()))
+    _render_coverage(r.data.get("coverage"), out)
+
+
+def _render_coverage(coverage: dict | None, out: Out) -> None:
+    uncovered = (coverage or {}).get("uncovered") or []
+    if not uncovered:
+        return
+    n = len(uncovered)
+    out.echo("")
+    out.echo(
+        f"Coverage: {n} file(s) import an LLM SDK but blogus found no LLM call in them, "
+        "so any prompts they send are not locked:"
+    )
+    for u in uncovered[:10]:
+        out.echo(f"  {u['path']}  ({u['sdk']})")
+    if n > 10:
+        out.echo(f"  ... and {n - 10} more (see --json)")
+    out.echo(
+        "Calls made through a client or function from another module aren't followed. "
+        "Move those prompts to .prompt files, or call the SDK in the file that builds the prompt."
+    )
 
 
 @cli.command("scan")

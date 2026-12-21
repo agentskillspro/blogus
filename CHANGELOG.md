@@ -12,6 +12,14 @@ question: did any prompt this repo ships change without review?
 
 - Detect OpenAI `responses.parse` and `responses.stream` in Python and JS/TS.
   Run `blogus lock` to record these newly detected calls.
+- Python LLM calls made through an alias or wrapper in the same file are
+  detected: the callee is followed through names, `self.<attr>` assignments,
+  `@property` methods and same-file function returns to a known SDK function
+  (`self.completion(...)` where `completion` returns `litellm.completion`).
+  Run `blogus lock` to record these newly detected calls.
+- `scan` reports coverage gaps: files that import an LLM SDK (Python or
+  JS/TS) but had no call blogus could find are listed after the results and
+  under `data.coverage` in `--json`, so a partial lock no longer looks complete.
 - `scan`, `lock` and `verify` cover agent skills (every `SKILL.md` directory,
   hashed with its reference files), agent instruction files (`CLAUDE.md`,
   `AGENTS.md`, Cursor, Copilot, Windsurf and Cline rules) and LLM calls in

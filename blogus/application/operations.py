@@ -132,6 +132,13 @@ def scan_op(cfg: Config, kinds: tuple[str, ...] | None = None) -> Result:
             {"path": m.path, "line": m.line, "name": m.name, "hash": m.hash} for m in result.markers
         ],
     }
+    if result.code_files:
+        data["coverage"] = {
+            "code_files": result.code_files,
+            # Files that import an LLM SDK but had no call blogus could find:
+            # their prompts are not locked.
+            "uncovered": [{"path": p, "sdk": sdk} for p, sdk in result.uncovered],
+        }
     nxt = [cfg.cmd("lock")] if result.artifacts and not cfg.lock_path.is_file() else []
     return Result("scan", data, findings, nxt)
 
