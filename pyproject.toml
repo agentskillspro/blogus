@@ -2,7 +2,7 @@
 name = "blogus"
 dynamic = ["version"]
 description = "Catch prompt and agent-skill changes in CI: lock .prompt files, SKILL.md skills, AGENTS.md and LLM calls by hash, and fail the check when one differs."
-authors = [{name = "Dipankar Sarkar", email = "me@dipankar.name"}]
+authors = [{name = "Dipankar Sarkar", email = "25072+dipankar@users.noreply.github.com"}]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
