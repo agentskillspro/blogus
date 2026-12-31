@@ -54,6 +54,10 @@ question: did any prompt this repo ships change without review?
 
 ### Changed
 
+- Python files with syntax errors now use the same provider call names as
+  parsed files, including streaming, structured outputs and LiteLLM calls.
+  Newly detected calls can bring previously missed files into the lock.
+
 - **Lock format v2.** Full SHA-256 of each file's content, no git commit or
   version fields, so `blogus lock` is idempotent. Version 1 locks still
   verify (with a `lock.v1` warning) until the next `blogus lock` upgrades them.

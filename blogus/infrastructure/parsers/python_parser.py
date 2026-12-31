@@ -161,7 +161,7 @@ class PythonPromptParser:
         try:
             tree = ast.parse(source, filename=str(filename))
         except (SyntaxError, ValueError):
-            return self._regex_fallback(source)
+            return self._regex_fallback()
         self._collect_imports(tree)
         self.llm_sdk = _llm_sdk(tree)
         self._parents: dict[int, ast.AST] = {}
@@ -719,32 +719,42 @@ class PythonPromptParser:
                     )
                 )
 
-    def _regex_fallback(self, source: str) -> list[DetectedPrompt]:
+    def _regex_fallback(self) -> list[DetectedPrompt]:
         """Files that don't parse still get their LLM calls reported (prompt unknown)."""
-        pattern = re.compile(
-            r"(chat\.completions\.create|messages\.create|responses\.create|"
-            r"\bresponses\.(?:parse|stream)|litellm\.a?completion)\s*\("
-        )
+        # Match dotted names once, then let the AST parser's provider rules decide.
+        source = "\n".join(self._lines)
+        dotted = re.compile(r"\b\w+(?:\s*\.\s*\w+)+")
+        call = re.compile(r"\s*\(")
         found = []
-        for i, line in enumerate(source.splitlines(), 1):
-            if pattern.search(line) and not line.lstrip().startswith("#"):
-                found.append(
-                    DetectedPrompt(
-                        file_path=self._file,
-                        line_number=i,
-                        end_line=i,
-                        prompt_text=line.strip(),
-                        detection_type="llm_call",
-                        api_type="unknown",
-                        function_name=None,
-                        variable_name=None,
-                        linked_prompt=None,
-                        version_info=None,
-                        stmt_line=i,
-                        incomplete=True,  # the file doesn't parse: hash all of it
-                        markable=False,
-                    )
+        offset, i = 0, 1
+        for match in dotted.finditer(source):
+            if not call.match(source, match.end()):
+                continue
+            chain = re.split(r"\s*\.\s*", match.group())
+            if match_api(chain) is None:
+                continue
+            i += source.count("\n", offset, match.start())
+            offset = match.start()
+            line = self._lines[i - 1]
+            if line.lstrip().startswith("#"):
+                continue
+            found.append(
+                DetectedPrompt(
+                    file_path=self._file,
+                    line_number=i,
+                    end_line=i + match.group().count("\n"),
+                    prompt_text=line.strip(),
+                    detection_type="llm_call",
+                    api_type="unknown",
+                    function_name=None,
+                    variable_name=None,
+                    linked_prompt=None,
+                    version_info=None,
+                    stmt_line=i,
+                    incomplete=True,  # the file doesn't parse: hash all of it
+                    markable=False,
                 )
+            )
         return found
 
 

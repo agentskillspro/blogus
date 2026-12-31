@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from blogus.domain.services.detection_engine import scan
 from blogus.infrastructure.fs.walk import list_files
 from blogus.infrastructure.parsers.instruction_files import (
@@ -181,6 +183,45 @@ async def run():
     calls = PythonPromptParser().parse_string(src)
     assert [c.api_type for c in calls] == ["openai"] * 4
     assert [c.payload for c in calls] == [{"input": s} for s in ("one", "two", "three", "four")]
+
+
+@pytest.mark.parametrize(
+    "callee",
+    [
+        "client.chat.completions.create",
+        "instructor.chat.completions.parse",
+        "openai.ChatCompletion.create",
+        "client.messages.create",
+        "client.messages.stream",
+        "client.responses.create",
+        "client.responses.parse",
+        "client.responses.stream",
+        "litellm.completion",
+        "litellm.acompletion",
+        "litellm.text_completion",
+        "litellm.atext_completion",
+        "litellm.responses",
+        "litellm.adapter.completion",
+    ],
+)
+def test_python_fallback_recognizes_provider_calls(callee):
+    for name in (callee, callee.replace(".", " . "), callee.replace(".", "\n    .")):
+        src = f"if :\n{name} (prompt='hello')"
+        [call] = PythonPromptParser().parse_string(src)
+        assert call.incomplete
+        assert call.line_number == 2
+        assert call.end_line == 2 + name.count("\n")
+
+
+def test_python_fallback_counts_calls_and_skips_comments_and_lookalikes():
+    src = """if :
+    # client.messages.stream()
+other_messages.stream()
+client.messages.stream(); client.chat.completions.parse()
+"""
+    calls = PythonPromptParser().parse_string(src)
+    assert [call.line_number for call in calls] == [4, 4]
+    assert all(call.incomplete for call in calls)
 
 
 def test_python_responses_in_unparseable_file():
