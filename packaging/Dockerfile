@@ -4,7 +4,7 @@
 #
 # Built by the release workflow from the wheel it uploads to PyPI:
 #   docker build -f packaging/Dockerfile dist/
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 ARG VERSION
 LABEL org.opencontainers.image.title="blogus" \
